@@ -1,0 +1,35 @@
+{
+  "characters" : {
+    "Slot 1: Fortnite" : {
+      "override" : { },
+      "hidden" : [ ],
+      "lastBoss" : null,
+      "knownKills" : {
+        "FlexileSentry" : 1,
+        "RuinSentinels" : 1,
+        "Pursuer" : 1,
+        "LastGiant" : 1,
+        "Dragonrider" : 1,
+        "Najka" : 1
+      }
+    },
+    "Slot 2: 100" : {
+      "override" : { },
+      "hidden" : [ "last_giant", "self_recollection" ],
+      "lastBoss" : "LastGiant",
+      "knownKills" : {
+        "LastGiant" : 1,
+        "Dragonrider" : 1
+      }
+    }
+  },
+  "fingerprints" : {
+    "1" : "a958f8f3019c54aa027c0e6a9472d785",
+    "2" : "fcf9e217eb10a790a0a92e4de6d8f8eb"
+  },
+  "lastActiveSlot" : 2,
+  "pinnedSlot" : 2,
+  "alwaysOnTop" : false,
+  "showHidden" : false,
+  "lastBackupDay" : "2026-10-20"
+}
