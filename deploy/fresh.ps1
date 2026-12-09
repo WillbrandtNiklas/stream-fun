@@ -1,0 +1,191 @@
+# TheoHak - komplett getrennte Frisch-Installation.
+# Eigener Ordner (C:\TheoHak), eigener geplanter Task (TheoHak), eigener Port (8099).
+# Entfernt vorher JEDE alte Installation (Tasks, Prozesse, blockierter Port), schreibt
+# alle Hilfsskripte selbst in den Ordner und startet sofort. ALS ADMINISTRATOR ausfuehren.
+param(
+    [string]$Dir  = 'C:\TheoHak',
+    [string]$Name = 'TheoHak',
+    [int]   $Port = 8099,
+    [string]$Repo = 'WillbrandtNiklas/stream-fun',
+    [string]$Asset = 'SheesheoHak.zip',
+    [string]$WebhookUrl = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+         ).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
+if (-not $admin) {
+    Write-Warning 'Bitte diese PowerShell ALS ADMINISTRATOR oeffnen und den Befehl erneut ausfuehren.'
+    return
+}
+
+Write-Host "== TheoHak Frisch-Installation ==" -ForegroundColor Cyan
+
+# ---------- 1. ALLE alten Installationen entfernen ----------
+Write-Host 'Entferne alte Installationen ...'
+foreach ($t in 'TheoHak','SheesheoHak','StreamFun') {
+    Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue
+}
+# Watchdog/Pruefer/alte Server/Tunnel aus JEDEM Ordner beenden
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.CommandLine -match 'agent\.ps1|ensure\.ps1|remote-fun\.jar'
+} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-Process SheesheoHak,TheoHak,cloudflared -ErrorAction SilentlyContinue |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+# Prozesse auf dem (neuen und alten) Port freiraeumen
+foreach ($p in @($Port,8080)) {
+    try {
+        Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty OwningProcess -Unique |
+            ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+    } catch {}
+}
+Start-Sleep 1
+
+# ---------- 2. Ordner + Skripte schreiben ----------
+New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+
+$agent = @'
+# __NAME__ Watchdog: laedt die neueste Version, startet den Server (unsichtbar, Port __PORT__),
+# startet den Cloudflare-Tunnel, meldet den Link und startet alles neu, wenn etwas beendet wird.
+$ErrorActionPreference = 'SilentlyContinue'
+
+$Repo       = '__REPO__'
+$WebhookUrl = '__WEBHOOK__'
+$Port       = __PORT__
+$Asset      = '__ASSET__'
+
+$Dir      = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $Dir
+$Zip      = Join-Path $Dir $Asset
+$App      = Join-Path $Dir 'SheesheoHak'
+$Exe      = Join-Path $App 'SheesheoHak.exe'
+$VerFile  = Join-Path $Dir 'version.txt'
+$LinkFile = Join-Path $Dir 'link.txt'
+$Cf       = Join-Path $Dir 'cloudflared.exe'
+
+function Log($m) {
+    try { Add-Content (Join-Path $Dir 'agent.log') ((Get-Date -Format s) + ' ' + $m) } catch {}
+}
+
+function Update-App {
+    try {
+        $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'theohak' }
+        $tag = $rel.tag_name
+        $cur = ''
+        if (Test-Path $VerFile) { $cur = (Get-Content $VerFile -Raw).Trim() }
+        if ($tag -and ($tag -ne $cur -or -not (Test-Path $Exe))) {
+            $a = $rel.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
+            if ($a) {
+                Log "Lade $tag ..."
+                $tmp = "$Zip.new"
+                Invoke-WebRequest $a.browser_download_url -OutFile $tmp -Headers @{ 'User-Agent' = 'theohak' }
+                Remove-Item $App -Recurse -Force -ErrorAction SilentlyContinue
+                Expand-Archive -Path $tmp -DestinationPath $Dir -Force
+                Move-Item $tmp $Zip -Force
+                Set-Content $VerFile $tag
+                Log "Aktualisiert auf $tag"
+            }
+        }
+    } catch { Log "Update-Fehler: $_" }
+}
+
+function Start-Tunnel {
+    $errLog = Join-Path $Dir 'cf.err'; $outLog = Join-Path $Dir 'cf.out'
+    Remove-Item $errLog, $outLog -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath $Cf `
+        -ArgumentList @('tunnel', '--url', "http://localhost:$Port", '--no-autoupdate') `
+        -WindowStyle Hidden -PassThru -RedirectStandardError $errLog -RedirectStandardOutput $outLog
+    $url = $null
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 1000
+        $txt = Get-Content $errLog, $outLog -Raw -ErrorAction SilentlyContinue
+        if ($txt -match 'https://[a-z0-9-]+\.trycloudflare\.com') { $url = $Matches[0]; break }
+    }
+    if ($url) {
+        Set-Content $LinkFile $url
+        Log "Link: $url"
+        if ($WebhookUrl) {
+            try {
+                $body = @{ content = "__NAME__ ist online: $url" } | ConvertTo-Json
+                Invoke-RestMethod $WebhookUrl -Method Post -ContentType 'application/json' -Body $body | Out-Null
+            } catch { Log "Webhook-Fehler: $_" }
+        }
+    } else { Log "Kein Cloudflare-Link gefunden (cf.err pruefen)" }
+    return $p
+}
+
+if (-not (Test-Path $Cf)) {
+    try {
+        Log "Lade cloudflared ..."
+        Invoke-WebRequest 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $Cf
+    } catch { Log "cloudflared-Download fehlgeschlagen: $_" }
+}
+
+Log "Watchdog gestartet (Port $Port)"
+$env:SERVER_PORT = "$Port"
+while ($true) {
+    Update-App
+    if (-not (Test-Path $Exe)) { Log "App noch nicht vorhanden, warte 20s"; Start-Sleep 20; continue }
+    $cf = Start-Tunnel
+    $java = Start-Process -FilePath $Exe -WorkingDirectory $Dir -ArgumentList "--server.port=$Port" -PassThru
+    Log "Server gestartet (PID $($java.Id), Port $Port)"
+    while (-not $java.HasExited) {
+        Start-Sleep 3
+        if ($cf -and $cf.HasExited) { Log "Tunnel weg -> neu"; $cf = Start-Tunnel }
+    }
+    Log "Server beendet -> Neustart in 2s"
+    try { if ($cf) { Stop-Process -Id $cf.Id -Force } } catch {}
+    Start-Sleep 2
+}
+'@
+$agent = $agent.Replace('__REPO__',$Repo).Replace('__WEBHOOK__',$WebhookUrl).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)
+Set-Content (Join-Path $Dir 'agent.ps1') $agent -Encoding UTF8
+
+$ensure = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$Dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$running = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+    Where-Object { $_.CommandLine -like ('*' + $Dir + '\agent.ps1*') }
+if (-not $running) {
+    Start-Process wscript.exe -ArgumentList ('"' + (Join-Path $Dir 'run.vbs') + '"') -WorkingDirectory $Dir
+}
+'@
+Set-Content (Join-Path $Dir 'ensure.ps1') $ensure -Encoding UTF8
+
+$runvbs = @'
+Set sh = CreateObject("WScript.Shell")
+dir = Left(WScript.ScriptFullName, InStrRev(WScript.ScriptFullName, "\"))
+sh.Run "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & dir & "agent.ps1""", 0, False
+'@
+Set-Content (Join-Path $Dir 'run.vbs') $runvbs -Encoding ASCII
+
+$ensurevbs = @'
+Set sh = CreateObject("WScript.Shell")
+dir = Left(WScript.ScriptFullName, InStrRev(WScript.ScriptFullName, "\"))
+sh.Run "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & dir & "ensure.ps1""", 0, False
+'@
+Set-Content (Join-Path $Dir 'ensure.vbs') $ensurevbs -Encoding ASCII
+
+Get-ChildItem $Dir -File | Unblock-File -ErrorAction SilentlyContinue
+
+# ---------- 3. Geplanten Task anlegen + starten ----------
+$vbs       = Join-Path $Dir 'ensure.vbs'
+$action    = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"' + $vbs + '"') -WorkingDirectory $Dir
+$tLogon    = New-ScheduledTaskTrigger -AtLogOn
+$tRepeat   = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+                -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName $Name -Action $action -Trigger @($tLogon, $tRepeat) `
+    -Principal $principal -Settings $settings -Force | Out-Null
+Start-ScheduledTask -TaskName $Name
+
+Write-Host ''
+Write-Host "Fertig. Task '$Name' laeuft, Ordner: $Dir, Port: $Port." -ForegroundColor Green
+Write-Host "Die App (ca. 78 MB) wird jetzt geladen - nach ~1-2 Minuten erscheint sie im Task-Manager."
+Write-Host "Link danach in $Dir\link.txt . Fehlerprotokoll: $Dir\agent.log"
