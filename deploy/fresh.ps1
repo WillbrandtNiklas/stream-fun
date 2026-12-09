@@ -156,12 +156,15 @@ function Start-Tunnel {
 }
 
 function Ensure-Cloudflared {
-    if (Test-Path $Cf) { return }
+    # kaputte/abgebrochene Datei (cloudflared ist ~50-70 MB) verwerfen und neu laden
+    if ((Test-Path $Cf) -and (Get-Item $Cf).Length -gt 20MB) { return }
+    if (Test-Path $Cf) { Log "cloudflared unvollstaendig ($([math]::Round((Get-Item $Cf).Length/1MB)) MB) -> neu laden"; Remove-Item $Cf -Force -ErrorAction SilentlyContinue }
     Log "Lade cloudflared ..."
-    if (Get-File 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' $Cf) {
+    if ((Get-File 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' $Cf) -and (Get-Item $Cf).Length -gt 20MB) {
         Log "cloudflared geladen"
     } else {
-        Log "cloudflared-Download fehlgeschlagen"
+        Log "cloudflared-Download fehlgeschlagen/unvollstaendig"
+        Remove-Item $Cf -Force -ErrorAction SilentlyContinue
     }
 }
 
