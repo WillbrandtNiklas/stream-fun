@@ -106,8 +106,9 @@ function Update-App {
                 if (Get-File $a.browser_download_url $tmp) {
                     Log "Download fertig, entpacke ..."
                     Remove-Item $App -Recurse -Force -ErrorAction SilentlyContinue
-                    Expand-Archive -Path $tmp -DestinationPath $Dir -Force
+                    # erst auf .zip umbenennen - Expand-Archive akzeptiert nur die Endung .zip
                     Move-Item $tmp $Zip -Force
+                    Expand-Archive -Path $Zip -DestinationPath $Dir -Force
                     Set-Content $VerFile $tag
                     Log "Aktualisiert auf $tag"
                 } else {
