@@ -52,6 +52,7 @@ $agent = @'
 # __NAME__ Watchdog: laedt die neueste Version, startet den Server (unsichtbar, Port __PORT__),
 # startet den Cloudflare-Tunnel, meldet den Link und startet alles neu, wenn etwas beendet wird.
 $ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'   # sonst ist Invoke-WebRequest bei grossen Dateien extrem langsam
 
 $Repo       = '__REPO__'
 $WebhookUrl = '__WEBHOOK__'
