@@ -92,28 +92,39 @@ function Get-File($url, $out) {
     return $false
 }
 
+# Ermittelt den neuesten Tag OHNE api.github.com (vermeidet DNS/Rate-Limit):
+# wertet den Redirect der /releases/latest/download-URL aus (enthaelt /download/<tag>/).
+function Get-LatestTag {
+    $u = "https://github.com/$Repo/releases/latest/download/$Asset"
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    if (Test-Path $curl) {
+        $h = & $curl -sI --retry 3 --connect-timeout 30 -A 'theohak' $u 2>$null
+        foreach ($line in $h) { if ($line -match '/releases/download/([^/\r\n]+)/') { return $Matches[1] } }
+    }
+    return $null
+}
+
 function Update-App {
     try {
-        $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'theohak' }
-        $tag = $rel.tag_name
+        $tag = Get-LatestTag
         $cur = ''
         if (Test-Path $VerFile) { $cur = (Get-Content $VerFile -Raw).Trim() }
-        if ($tag -and ($tag -ne $cur -or -not (Test-Path $Exe))) {
-            $a = $rel.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
-            if ($a) {
-                Log "Lade $tag (ca. $([math]::Round($a.size/1MB)) MB) ..."
-                $tmp = "$Zip.new"
-                if (Get-File $a.browser_download_url $tmp) {
-                    Log "Download fertig, entpacke ..."
-                    Remove-Item $App -Recurse -Force -ErrorAction SilentlyContinue
-                    # erst auf .zip umbenennen - Expand-Archive akzeptiert nur die Endung .zip
-                    Move-Item $tmp $Zip -Force
-                    Expand-Archive -Path $Zip -DestinationPath $Dir -Force
-                    Set-Content $VerFile $tag
-                    Log "Aktualisiert auf $tag"
-                } else {
-                    Log "Download fehlgeschlagen, neuer Versuch spaeter"
-                }
+        # Wenn die Version nicht ermittelbar ist, aber die App schon da ist: nichts tun (Server laeuft weiter)
+        if (-not $tag) { if (Test-Path $Exe) { return } else { Log "Version nicht ermittelbar (DNS/Netz?), neuer Versuch"; return } }
+        if ($tag -ne $cur -or -not (Test-Path $Exe)) {
+            $url = "https://github.com/$Repo/releases/latest/download/$Asset"
+            Log "Lade $tag ..."
+            $tmp = "$Zip.new"
+            if (Get-File $url $tmp) {
+                Log "Download fertig, entpacke ..."
+                Remove-Item $App -Recurse -Force -ErrorAction SilentlyContinue
+                # erst auf .zip umbenennen - Expand-Archive akzeptiert nur die Endung .zip
+                Move-Item $tmp $Zip -Force
+                Expand-Archive -Path $Zip -DestinationPath $Dir -Force
+                Set-Content $VerFile $tag
+                Log "Aktualisiert auf $tag"
+            } else {
+                Log "Download fehlgeschlagen, neuer Versuch spaeter"
             }
         }
     } catch { Log "Update-Fehler: $_" }
