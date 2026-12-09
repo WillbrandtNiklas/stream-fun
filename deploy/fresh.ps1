@@ -133,14 +133,19 @@ function Update-App {
 function Start-Tunnel {
     $errLog = Join-Path $Dir 'cf.err'; $outLog = Join-Path $Dir 'cf.out'
     Remove-Item $errLog, $outLog -ErrorAction SilentlyContinue
-    $p = Start-Process -FilePath $Cf `
-        -ArgumentList @('tunnel', '--url', "http://localhost:$Port", '--no-autoupdate') `
-        -WindowStyle Hidden -PassThru -RedirectStandardError $errLog -RedirectStandardOutput $outLog
+    Log "Starte Tunnel ..."
+    $p = $null
+    try {
+        $p = Start-Process -FilePath $Cf `
+            -ArgumentList @('tunnel', '--url', "http://localhost:$Port", '--no-autoupdate', '--logfile', (Join-Path $Dir 'cf.log')) `
+            -WindowStyle Hidden -PassThru -RedirectStandardError $errLog -RedirectStandardOutput $outLog
+    } catch { Log "Tunnel-Start-Fehler: $_"; return $null }
     $url = $null
-    for ($i = 0; $i -lt 40; $i++) {
+    for ($i = 0; $i -lt 90; $i++) {
         Start-Sleep -Milliseconds 1000
-        $txt = Get-Content $errLog, $outLog -Raw -ErrorAction SilentlyContinue
+        $txt = Get-Content $errLog, $outLog, (Join-Path $Dir 'cf.log') -Raw -ErrorAction SilentlyContinue
         if ($txt -match 'https://[a-z0-9-]+\.trycloudflare\.com') { $url = $Matches[0]; break }
+        if ($p -and $p.HasExited) { Log "Tunnel-Prozess sofort beendet (cf.err/cf.log pruefen)"; break }
     }
     if ($url) {
         Set-Content $LinkFile $url
