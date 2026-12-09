@@ -58,6 +58,8 @@ $WebhookUrl = '__WEBHOOK__'
 $Port       = __PORT__
 $Asset      = '__ASSET__'
 
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+
 $Dir      = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Dir
 $Zip      = Join-Path $Dir $Asset
@@ -118,10 +120,12 @@ function Start-Tunnel {
     return $p
 }
 
-if (-not (Test-Path $Cf)) {
+function Ensure-Cloudflared {
+    if (Test-Path $Cf) { return }
     try {
         Log "Lade cloudflared ..."
-        Invoke-WebRequest 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $Cf
+        Invoke-WebRequest 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $Cf -TimeoutSec 120 -UseBasicParsing
+        Log "cloudflared geladen"
     } catch { Log "cloudflared-Download fehlgeschlagen: $_" }
 }
 
@@ -130,12 +134,20 @@ $env:SERVER_PORT = "$Port"
 while ($true) {
     Update-App
     if (-not (Test-Path $Exe)) { Log "App noch nicht vorhanden, warte 20s"; Start-Sleep 20; continue }
-    $cf = Start-Tunnel
+
+    # Server ZUERST starten - das darf nie am Tunnel-Download haengen
     $java = Start-Process -FilePath $Exe -WorkingDirectory $Dir -ArgumentList "--server.port=$Port" -PassThru
     Log "Server gestartet (PID $($java.Id), Port $Port)"
+
+    Ensure-Cloudflared
+    $cf = $null
+    if (Test-Path $Cf) { $cf = Start-Tunnel }
+
     while (-not $java.HasExited) {
         Start-Sleep 3
-        if ($cf -and $cf.HasExited) { Log "Tunnel weg -> neu"; $cf = Start-Tunnel }
+        if (-not (Test-Path $Cf)) { Ensure-Cloudflared }
+        if (-not $cf -and (Test-Path $Cf)) { $cf = Start-Tunnel }
+        elseif ($cf -and $cf.HasExited) { Log "Tunnel weg -> neu"; $cf = Start-Tunnel }
     }
     Log "Server beendet -> Neustart in 2s"
     try { if ($cf) { Stop-Process -Id $cf.Id -Force } } catch {}
