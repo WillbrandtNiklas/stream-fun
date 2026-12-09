@@ -74,6 +74,24 @@ function Log($m) {
     try { Add-Content (Join-Path $Dir 'agent.log') ((Get-Date -Format s) + ' ' + $m) } catch {}
 }
 
+# Robuster Download: erst curl.exe (in Windows eingebaut, schnell, mit Retry),
+# sonst WebClient als Fallback. Gibt $true bei Erfolg zurueck.
+function Get-File($url, $out) {
+    Remove-Item $out -Force -ErrorAction SilentlyContinue
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    if (Test-Path $curl) {
+        & $curl -L --fail --retry 3 --retry-delay 2 --connect-timeout 30 -A 'theohak' -o $out $url 2>$null
+        if ((Test-Path $out) -and (Get-Item $out).Length -gt 0) { return $true }
+    }
+    try {
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add('User-Agent','theohak')
+        $wc.DownloadFile($url, $out)
+        if ((Test-Path $out) -and (Get-Item $out).Length -gt 0) { return $true }
+    } catch { Log "WebClient-Fehler: $_" }
+    return $false
+}
+
 function Update-App {
     try {
         $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'theohak' }
@@ -83,14 +101,18 @@ function Update-App {
         if ($tag -and ($tag -ne $cur -or -not (Test-Path $Exe))) {
             $a = $rel.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
             if ($a) {
-                Log "Lade $tag ..."
+                Log "Lade $tag (ca. $([math]::Round($a.size/1MB)) MB) ..."
                 $tmp = "$Zip.new"
-                Invoke-WebRequest $a.browser_download_url -OutFile $tmp -Headers @{ 'User-Agent' = 'theohak' }
-                Remove-Item $App -Recurse -Force -ErrorAction SilentlyContinue
-                Expand-Archive -Path $tmp -DestinationPath $Dir -Force
-                Move-Item $tmp $Zip -Force
-                Set-Content $VerFile $tag
-                Log "Aktualisiert auf $tag"
+                if (Get-File $a.browser_download_url $tmp) {
+                    Log "Download fertig, entpacke ..."
+                    Remove-Item $App -Recurse -Force -ErrorAction SilentlyContinue
+                    Expand-Archive -Path $tmp -DestinationPath $Dir -Force
+                    Move-Item $tmp $Zip -Force
+                    Set-Content $VerFile $tag
+                    Log "Aktualisiert auf $tag"
+                } else {
+                    Log "Download fehlgeschlagen, neuer Versuch spaeter"
+                }
             }
         }
     } catch { Log "Update-Fehler: $_" }
@@ -123,11 +145,12 @@ function Start-Tunnel {
 
 function Ensure-Cloudflared {
     if (Test-Path $Cf) { return }
-    try {
-        Log "Lade cloudflared ..."
-        Invoke-WebRequest 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $Cf -TimeoutSec 120 -UseBasicParsing
+    Log "Lade cloudflared ..."
+    if (Get-File 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' $Cf) {
         Log "cloudflared geladen"
-    } catch { Log "cloudflared-Download fehlgeschlagen: $_" }
+    } else {
+        Log "cloudflared-Download fehlgeschlagen"
+    }
 }
 
 Log "Watchdog gestartet (Port $Port)"
