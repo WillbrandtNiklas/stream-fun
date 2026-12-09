@@ -131,19 +131,21 @@ function Update-App {
 }
 
 function Start-Tunnel {
-    $errLog = Join-Path $Dir 'cf.err'; $outLog = Join-Path $Dir 'cf.out'
-    Remove-Item $errLog, $outLog -ErrorAction SilentlyContinue
+    $errLog = Join-Path $Dir 'cf.err'; $outLog = Join-Path $Dir 'cf.out'; $cfLog = Join-Path $Dir 'cf.log'
+    # alle drei leeren - sonst matcht das Regex eine alte URL aus einem frueheren Lauf
+    Remove-Item $errLog, $outLog, $cfLog -ErrorAction SilentlyContinue
     Log "Starte Tunnel ..."
     $p = $null
     try {
         $p = Start-Process -FilePath $Cf `
-            -ArgumentList @('tunnel', '--url', "http://localhost:$Port", '--no-autoupdate', '--logfile', (Join-Path $Dir 'cf.log')) `
+            -ArgumentList @('tunnel', '--url', "http://localhost:$Port", '--no-autoupdate', '--logfile', $cfLog) `
             -WindowStyle Hidden -PassThru -RedirectStandardError $errLog -RedirectStandardOutput $outLog
     } catch { Log "Tunnel-Start-Fehler: $_"; return $null }
     $url = $null
     for ($i = 0; $i -lt 90; $i++) {
         Start-Sleep -Milliseconds 1000
-        $txt = Get-Content $errLog, $outLog, (Join-Path $Dir 'cf.log') -Raw -ErrorAction SilentlyContinue
+        # -join: Get-Content mehrerer Dateien liefert ein Array; nur ein echter String fuellt $Matches
+        $txt = (Get-Content $errLog, $outLog, $cfLog -Raw -ErrorAction SilentlyContinue) -join "`n"
         if ($txt -match 'https://[a-z0-9-]+\.trycloudflare\.com') { $url = $Matches[0]; break }
         if ($p -and $p.HasExited) { Log "Tunnel-Prozess sofort beendet (cf.err/cf.log pruefen)"; break }
     }
@@ -184,17 +186,20 @@ while ($true) {
     Log "Server gestartet (PID $($java.Id), Port $Port)"
 
     Ensure-Cloudflared
-    $cf = $null
-    if (Test-Path $Cf) { $cf = Start-Tunnel }
+    # WICHTIG: NICHT $cf nennen - PowerShell ist case-insensitiv, $cf == $Cf (cloudflared-Pfad)!
+    $tunnel = $null
+    if (Test-Path $Cf) { $tunnel = Start-Tunnel }
 
     while (-not $java.HasExited) {
         Start-Sleep 3
         if (-not (Test-Path $Cf)) { Ensure-Cloudflared }
-        if (-not $cf -and (Test-Path $Cf)) { $cf = Start-Tunnel }
-        elseif ($cf -and $cf.HasExited) { Log "Tunnel weg -> neu"; $cf = Start-Tunnel }
+        if (-not $tunnel -and (Test-Path $Cf)) { $tunnel = Start-Tunnel }
+        elseif ($tunnel -and $tunnel.HasExited) { Log "Tunnel weg -> neu"; $tunnel = Start-Tunnel }
     }
     Log "Server beendet -> Neustart in 2s"
-    try { if ($cf) { Stop-Process -Id $cf.Id -Force } } catch {}
+    # Server-Prozessbaum sicher beenden (sonst haelt ein Orphan Port 8099 und blockiert den Neustart)
+    try { taskkill /PID $java.Id /T /F 2>$null | Out-Null } catch {}
+    try { if ($tunnel) { Stop-Process -Id $tunnel.Id -Force } } catch {}
     Start-Sleep 2
 }
 '@
