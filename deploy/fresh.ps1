@@ -146,7 +146,9 @@ function Start-Tunnel {
         Start-Sleep -Milliseconds 1000
         # -join: Get-Content mehrerer Dateien liefert ein Array; nur ein echter String fuellt $Matches
         $txt = (Get-Content $errLog, $outLog, $cfLog -Raw -ErrorAction SilentlyContinue) -join "`n"
-        if ($txt -match 'https://[a-z0-9-]+\.trycloudflare\.com') { $url = $Matches[0]; break }
+        # LETZTE URL nehmen - cf.log kann aus frueheren Laeufen alte, tote URLs enthalten (sonst HTTP 530)
+        $ms = [regex]::Matches($txt, 'https://[a-z0-9-]+\.trycloudflare\.com')
+        if ($ms.Count -gt 0) { $url = $ms[$ms.Count - 1].Value; break }
         if ($p -and $p.HasExited) { Log "Tunnel-Prozess sofort beendet (cf.err/cf.log pruefen)"; break }
     }
     if ($url) {
@@ -175,30 +177,43 @@ function Ensure-Cloudflared {
     }
 }
 
+# Port-Guard: ist :Port schon offen, laeuft bereits ein Server -> keinen zweiten JVM starten
+function Test-Port($p) {
+    try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', [int]$p); $ok = $c.Connected; $c.Close(); return $ok } catch { return $false }
+}
+
 Log "Watchdog gestartet (Port $Port)"
 $env:SERVER_PORT = "$Port"
 while ($true) {
     Update-App
     if (-not (Test-Path $Exe)) { Log "App noch nicht vorhanden, warte 20s"; Start-Sleep 20; continue }
 
-    # Server ZUERST starten - das darf nie am Tunnel-Download haengen
-    $java = Start-Process -FilePath $Exe -WorkingDirectory $Dir -ArgumentList "--server.port=$Port" -PassThru
-    Log "Server gestartet (PID $($java.Id), Port $Port)"
+    # Nur starten, wenn der Port NICHT schon bedient wird (verhindert JVM-Sturm + "Failed to launch JVM")
+    $java = $null
+    if (Test-Port $Port) {
+        Log "Port $Port bereits bedient - nutze vorhandenen Server"
+    } else {
+        $java = Start-Process -FilePath $Exe -WorkingDirectory $Dir -ArgumentList "--server.port=$Port" -PassThru
+        Log "Server gestartet (PID $($java.Id), Port $Port)"
+        Start-Sleep 3
+    }
 
     Ensure-Cloudflared
     # WICHTIG: NICHT $cf nennen - PowerShell ist case-insensitiv, $cf == $Cf (cloudflared-Pfad)!
     $tunnel = $null
     if (Test-Path $Cf) { $tunnel = Start-Tunnel }
 
-    while (-not $java.HasExited) {
+    while ($true) {
         Start-Sleep 3
+        if ($java -and $java.HasExited) { break }                 # eigener Server weg
+        if (-not $java -and -not (Test-Port $Port)) { break }      # adoptierter Server weg
         if (-not (Test-Path $Cf)) { Ensure-Cloudflared }
         if (-not $tunnel -and (Test-Path $Cf)) { $tunnel = Start-Tunnel }
         elseif ($tunnel -and $tunnel.HasExited) { Log "Tunnel weg -> neu"; $tunnel = Start-Tunnel }
     }
-    Log "Server beendet -> Neustart in 2s"
-    # Server-Prozessbaum sicher beenden (sonst haelt ein Orphan Port 8099 und blockiert den Neustart)
-    try { taskkill /PID $java.Id /T /F 2>$null | Out-Null } catch {}
+    Log "Server/Port weg -> Neustart in 2s"
+    # eigenen Server-Prozessbaum sicher beenden (sonst haelt ein Orphan den Port und blockiert den Neustart)
+    try { if ($java) { taskkill /PID $java.Id /T /F 2>$null | Out-Null } } catch {}
     try { if ($tunnel) { Stop-Process -Id $tunnel.Id -Force } } catch {}
     Start-Sleep 2
 }
