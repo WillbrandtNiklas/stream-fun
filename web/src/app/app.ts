@@ -75,6 +75,15 @@ interface Video { id: string; title: string; channel: string; length: string; th
     </section>
 
     <section class="card">
+      <span class="label">Sans Fight (echt!)</span>
+      <div class="row">
+        <button class="hack" (click)="post('/api/sans-start', 'Sans Fight gestartet')">💀 Sans Fight starten</button>
+        <button (click)="post('/api/sans-stop', 'Sans Fight abgebrochen')">🛑 Abbrechen</button>
+      </div>
+      <span class="hint">Vollbild, nicht wegklickbar (Alt+F4/Alt+Tab/Win geblockt). Tod = echtes Herunterfahren.</span>
+    </section>
+
+    <section class="card">
       <span class="label">Streiche & Lautstärke</span>
       <div class="row">
         <button (click)="post('/api/fake-shutdown', 'Fake-Herunterfahren läuft (10 s)')">💀 Fake-Herunterfahren</button>

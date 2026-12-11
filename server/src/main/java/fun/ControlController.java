@@ -40,6 +40,7 @@ public class ControlController {
     private final FakeShutdown fakeShutdown;
     private final HackOverlay hack;
     private final BossFight boss;
+    private final SansFight sans;
     private final ScheduledExecutorService ex = Executors.newScheduledThreadPool(2);
     private ScheduledFuture<?> freeze;
 
@@ -58,12 +59,13 @@ public class ControlController {
     private volatile String curId;
     private volatile boolean curVideo;
 
-    public ControlController(FlyOverlay flies, FakeShutdown fakeShutdown, HackOverlay hack, BossFight boss) throws AWTException {
+    public ControlController(FlyOverlay flies, FakeShutdown fakeShutdown, HackOverlay hack, BossFight boss, SansFight sans) throws AWTException {
         this.robot = new Robot();
         this.flies = flies;
         this.fakeShutdown = fakeShutdown;
         this.hack = hack;
         this.boss = boss;
+        this.sans = sans;
         // beim Beenden (z. B. Update) offene Player-Fenster mit schließen
         Runtime.getRuntime().addShutdownHook(new Thread(this::stopPlayerInternal));
         // beim Start alte, evtl. beschädigte Chrome-Profile vom letzten Lauf entfernen (verhindert "Profilfehler")
@@ -258,6 +260,21 @@ public class ControlController {
     @PostMapping("/boss-stop")
     public void bossStop() {
         boss.stop();
+    }
+
+    /**
+     * Startet den Sans-Fight (bestehende Seite) im Kiosk-Vollbild. ACHTUNG – echte Effekte: nicht
+     * normal schliessbar (Alt+F4 & Co. geblockt), bei Tod (HP 0) echtes Herunterfahren. Abbruch: Strg+G.
+     */
+    @PostMapping("/sans-start")
+    public void sansStart() {
+        sans.start();
+    }
+
+    /** Bricht den Sans-Fight sofort ab und annulliert ein eingeleitetes Herunterfahren. */
+    @PostMapping("/sans-stop")
+    public void sansStop() {
+        sans.stop();
     }
 
     /** Systemlautstärke: action=up|down|mute (up/down um 'steps' Schritte, je Schritt ~2 %). */
