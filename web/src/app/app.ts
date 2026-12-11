@@ -71,7 +71,7 @@ interface Video { id: string; title: string; channel: string; length: string; th
       <div class="row">
         <button (click)="post('/api/boss-stop', 'Bosskampf abgebrochen')">🛑 Abbrechen</button>
       </div>
-      <span class="hint">Super-Attacke = Alt+F4, Niederlage = echtes Herunterfahren. Höhere Stufe = öfter/härter. Abbruch am PC: Strg+G.</span>
+      <span class="hint">Super-Attacke = Alt+F4, Niederlage = echtes Herunterfahren. Höhere Stufe = öfter/härter.</span>
     </section>
 
     <section class="card">

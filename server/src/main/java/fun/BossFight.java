@@ -421,7 +421,7 @@ public class BossFight {
         shutdownArmed = true;
         try {
             new ProcessBuilder("shutdown", "/s", "/t", String.valueOf(SHUTDOWN_SECS),
-                    "/c", "Boss besiegt. System wird heruntergefahren. (Strg+G zum Abbrechen)").start();
+                    "/c", "Boss besiegt. System wird heruntergefahren.").start();
         } catch (Throwable t) {
             shutdownArmed = false; // ohne echtes Herunterfahren bleibt es bei der Anzeige
         }
@@ -650,7 +650,7 @@ public class BossFight {
                 g.drawRect(bx, by, bw, 16);
             }
 
-            // Spieler-HP + Strg+G-Hinweis unten
+            // Spieler-HP unten (kein Strg+G-Hinweis – würde den Zuschauern den Abbruch-Shortcut verraten)
             if (phase != Phase.WIN) {
                 int bw = (int) (pw * 0.28), bx = px + 40, by = py + phh - 60;
                 g.setFont(smallFont);
@@ -664,10 +664,6 @@ public class BossFight {
                 g.setStroke(new BasicStroke(2f));
                 g.drawRect(bx, by, bw, 18);
             }
-            g.setFont(smallFont);
-            g.setColor(alpha(YELLOW, 220));
-            String hint = "STRG+G = ABBRUCH";
-            g.drawString(hint, px + pw - 40 - g.getFontMetrics().stringWidth(hint), py + phh - 44);
 
             // Phasen-Texte
             if (phase == Phase.INTRO) {
@@ -676,7 +672,7 @@ public class BossFight {
                 centerBig(g, "!! SUPER-ATTACKE !!", RED, 1);
                 g.setFont(hudFont);
                 g.setColor(YELLOW);
-                String s2 = "Fenster werden geschlossen – STRG+G";
+                String s2 = "Fenster werden geschlossen!";
                 g.drawString(s2, px + (pw - g.getFontMetrics().stringWidth(s2)) / 2, py + phh / 2 + bigFont.getSize());
             } else if (phase == Phase.WIN) {
                 centerBig(g, "GEWONNEN!", YELLOW, 1);
@@ -687,10 +683,6 @@ public class BossFight {
                 g.setColor(Color.WHITE);
                 String c = "HERUNTERFAHREN IN " + left;
                 g.drawString(c, px + (pw - g.getFontMetrics().stringWidth(c)) / 2, py + phh / 2 + bigFont.getSize() * 2);
-                g.setFont(hudFont);
-                g.setColor(YELLOW);
-                String s2 = "STRG+G zum Abbrechen";
-                g.drawString(s2, px + (pw - g.getFontMetrics().stringWidth(s2)) / 2, py + phh / 2 + bigFont.getSize() * 3);
             }
         }
 
