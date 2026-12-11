@@ -51,29 +51,53 @@ import org.springframework.stereotype.Component;
 public class SansFight {
     private static final String GAME_URL = "https://jcw87.github.io/c2-sans-fight/";
     private static final int SHUTDOWN_SECS = 30;
+    private static final boolean TEST_NO_SHUTDOWN = false; // TEST: kein echter Shutdown, treibt Kampf bis Tod
 
     /**
-     * Im Spiel ausgefuehrter Ausdruck: findet die globale HP/MaxHP-Variable und das laufende Layout
-     * selbst (unabhaengig von den minifizierten Schluessel-Namen) und gibt sie als JSON-String zurueck.
+     * EINMALIG injiziert: installiert im Spiel einen schnellen Beobachter (~30 ms), der HP/Layout selbst
+     * findet (unabhaengig von den minifizierten Schluessel-Namen) und beim ersten HP<=0 im Kampf ein
+     * BLEIBENDES Flag setzt. So kann der Tod nicht zwischen zwei langsamen Abfragen "verschwinden", wenn
+     * das Spiel sofort zuruecksetzt. Vorhandene Flags bleiben erhalten (wichtig nach einem Reconnect).
      */
-    private static final String HP_EXPR = """
-        (function(){try{
-          var rt = (typeof cr_getC2Runtime==='function') ? cr_getC2Runtime() : null;
-          if(!rt) return 'NO_RT';
-          var gv=null;
-          for(var k in rt){var v=rt[k];
-            if(Array.isArray(v)&&v.length&&v.every(function(e){return e&&typeof e==='object'&&typeof e.name==='string';})){
-              var hp=false,mx=false; for(var i=0;i<v.length;i++){if(v[i].name==='HP')hp=true; if(v[i].name==='MaxHP')mx=true;}
-              if(hp&&mx){gv=v; break;}
+    private static final String INJECT_JS = """
+        (function(){
+          function locate(){
+            var rt=(typeof cr_getC2Runtime==='function')?cr_getC2Runtime():null; if(!rt) return null;
+            var gv=null;
+            for(var k in rt){var v=rt[k];
+              if(Array.isArray(v)&&v.length&&v.every(function(e){return e&&typeof e==='object'&&typeof e.name==='string';})){
+                var hp=false,mx=false; for(var i=0;i<v.length;i++){if(v[i].name==='HP')hp=true; if(v[i].name==='MaxHP')mx=true;}
+                if(hp&&mx){gv=v;break;}
+              }
             }
+            var lay=null;
+            for(var k2 in rt){var v2=rt[k2];
+              if(v2&&typeof v2==='object'&&!Array.isArray(v2)&&typeof v2.name==='string'&&(v2.name==='BattleScreen'||v2.name==='MainMenu')){lay=v2.name;break;}
+            }
+            var hp=null; if(gv){for(var j=0;j<gv.length;j++){if(gv[j].name==='HP'){hp=gv[j].data;break;}}}
+            return {hp:hp, layout:lay};
           }
-          var layout=null;
-          for(var k2 in rt){var v2=rt[k2];
-            if(v2&&typeof v2==='object'&&!Array.isArray(v2)&&typeof v2.name==='string'&&(v2.name==='BattleScreen'||v2.name==='MainMenu')){layout=v2.name; break;}
+          window.__sansLocate = locate;
+          if(typeof window.__sansDead!=='boolean') window.__sansDead=false;
+          if(typeof window.__sansStarted!=='boolean') window.__sansStarted=false;
+          if(!window.__sansTimer){
+            window.__sansTimer = setInterval(function(){
+              try{ var s=locate(); if(!s) return;
+                if(s.layout==='BattleScreen' && s.hp>0) window.__sansStarted=true;
+                if(window.__sansStarted && s.hp!==null && s.hp<=0) window.__sansDead=true;
+              }catch(e){}
+            }, 30);
           }
-          if(!gv) return 'NO_GV';
-          var h=null,m=null; for(var j=0;j<gv.length;j++){if(gv[j].name==='HP')h=gv[j].data; if(gv[j].name==='MaxHP')m=gv[j].data;}
-          return JSON.stringify({hp:h,max:m,layout:layout});
+          return 'ok';
+        })()
+        """;
+
+    /** Alle 250 ms abgefragt: liefert das bleibende Tod-Flag plus HP/Layout (fuer Log) als JSON-String. */
+    private static final String POLL_JS = """
+        (function(){try{
+          var s = window.__sansLocate ? window.__sansLocate() : {hp:null,layout:null};
+          return JSON.stringify({dead:!!window.__sansDead, started:!!window.__sansStarted,
+                                 hp:s.hp, layout:s.layout, obs:!!window.__sansTimer});
         }catch(e){return 'ERR:'+e;}})()
         """;
 
@@ -88,16 +112,15 @@ public class SansFight {
     private volatile WebSocket ws;
     private Thread watcher;
     private volatile boolean shutdownArmed;
-    private boolean sawAliveInBattle; // erst scharf, wenn im Kampf einmal HP > 0 gesehen wurde
     private String lastLoggedLayout = "";
     private volatile String currentLayout = null;
     private volatile boolean autoStartDone = false; // Normal wurde gestartet (BattleScreen erreicht)
+    private double lastLoggedHp = Double.NaN;
 
     /** Startet den Sans-Fight (oder frischt einen laufenden nicht an). */
     public synchronized void start() {
         if (running) return;
         running = true;
-        sawAliveInBattle = false;
         lastLoggedLayout = "";
         currentLayout = null;
         autoStartDone = false;
@@ -191,44 +214,61 @@ public class SansFight {
 
     private void startWatcher(int port) {
         watcher = new Thread(() -> {
-            String wsUrl = discoverTarget(port);
-            if (wsUrl == null || !running) return;
-            final AtomicInteger id = new AtomicInteger(1);
-            try {
-                WebSocket w = http.newWebSocketBuilder()
-                        .buildAsync(URI.create(wsUrl), new CdpListener())
-                        .join();
-                ws = w;
-                System.out.println("sans: CDP verbunden, HP-Ueberwachung laeuft");
-                while (running) {
-                    String msg = "{\"id\":" + id.getAndIncrement()
+            while (running) {
+                String wsUrl = discoverTarget(port);
+                if (!running) return;
+                if (wsUrl == null) { sleepMs(500); continue; }
+                final AtomicInteger id = new AtomicInteger(1);
+                try {
+                    WebSocket w = http.newWebSocketBuilder()
+                            .buildAsync(URI.create(wsUrl), new CdpListener())
+                            .join();
+                    ws = w;
+                    System.out.println("sans: CDP verbunden, HP-Ueberwachung laeuft");
+                    // Schnellen Tod-Beobachter im Spiel installieren (idempotent; behaelt ein gesetztes
+                    // Flag nach einem Reconnect).
+                    w.sendText("{\"id\":" + id.getAndIncrement()
                             + ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":"
-                            + json.writeValueAsString(HP_EXPR) + ",\"returnByValue\":true}}";
-                    try { w.sendText(msg, true); } catch (Throwable t) { break; }
-                    // Auto-Start auf "Normal": im Menue (Cursor steht per Default auf Normal) bestaetigen,
-                    // bis der Kampf laeuft. Danach keine Tasten mehr senden.
-                    if (!autoStartDone) {
-                        if ("BattleScreen".equals(currentLayout)) {
-                            autoStartDone = true;
-                            System.out.println("sans: Normal gestartet (BattleScreen)");
-                        } else {
-                            try {
-                                sendKey(w, id, 90, "KeyZ", "z");     // Z = bestaetigen
-                                sendKey(w, id, 13, "Enter", "Enter"); // Enter = bestaetigen (Fallback)
-                            } catch (Throwable ignored) { }
+                            + json.writeValueAsString(INJECT_JS) + "}}", true);
+                    while (running) {
+                        String msg = "{\"id\":" + id.getAndIncrement()
+                                + ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":"
+                                + json.writeValueAsString(POLL_JS) + ",\"returnByValue\":true}}";
+                        try { w.sendText(msg, true); } catch (Throwable t) { break; }
+                        // Auto-Start auf "Normal": im Menue (Cursor steht per Default auf Normal) bestaetigen,
+                        // bis der Kampf laeuft. Danach keine Tasten mehr senden.
+                        if (!autoStartDone) {
+                            if ("BattleScreen".equals(currentLayout)) {
+                                autoStartDone = true;
+                                System.out.println("sans: Normal gestartet (BattleScreen)");
+                            } else {
+                                try {
+                                    sendKey(w, id, 90, "KeyZ", "z");     // Z = bestaetigen
+                                    sendKey(w, id, 13, "Enter", "Enter"); // Enter = bestaetigen (Fallback)
+                                } catch (Throwable ignored) { }
+                            }
+                        } else if (TEST_NO_SHUTDOWN && !shutdownArmed) {
+                            // TEST: Kampf antreiben (Dialoge/FIGHT bestaetigen), Seele steht still -> stirbt
+                            try { sendKey(w, id, 90, "KeyZ", "z"); } catch (Throwable ignored) { }
                         }
+                        Thread.sleep(250);
                     }
-                    Thread.sleep(250);
+                } catch (InterruptedException ie) {
+                    return;
+                } catch (Throwable t) {
+                    // Verbindung verloren -> unten neu verbinden. Der Beobachter laeuft im Spiel weiter und
+                    // haelt ein bereits gesetztes Tod-Flag, bis wir es wieder auslesen koennen.
                 }
-            } catch (InterruptedException ie) {
-                // Abbruch
-            } catch (Throwable t) {
-                // Verbindung weg -> Watcher endet, Spiel laeuft weiter (ohne Tod-Erkennung)
+                try { WebSocket old = ws; if (old != null) old.abort(); } catch (Throwable ignored) { }
+                ws = null;
+                if (running) { System.out.println("sans: CDP getrennt -> reconnect"); sleepMs(500); }
             }
         }, "sans-watcher");
         watcher.setDaemon(true);
         watcher.start();
     }
+
+    private static void sleepMs(long ms) { try { Thread.sleep(ms); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); } }
 
     /** Sendet eine echte (trusted) Tastatureingabe an die Seite: keyDown + keyUp ueber CDP Input.dispatchKeyEvent. */
     private void sendKey(WebSocket w, AtomicInteger id, int vk, String code, String key) {
@@ -285,23 +325,27 @@ public class SansFight {
         }
     }
 
-    /** Verarbeitet eine HP-Momentaufnahme aus dem Spiel. Fire-on-death ist gegen Fehlalarme abgesichert. */
+    /**
+     * Verarbeitet eine Momentaufnahme aus dem Spiel. Der Tod kommt aus dem bleibenden Flag des
+     * schnellen In-Game-Beobachters (nie verpasst, auch wenn das Spiel sofort zuruecksetzt).
+     */
     private synchronized void onHpPayload(String payload) {
         if (!running) return;
-        if (payload == null || payload.startsWith("NO_") || payload.startsWith("ERR")) return;
+        if (payload == null || payload.startsWith("ERR")) return;
         try {
             JsonNode n = json.readTree(payload);
-            if (!n.has("hp") || n.get("hp").isNull()) return;
-            double hp = n.get("hp").asDouble();
             String layout = n.path("layout").asText("");
             currentLayout = layout;
-            if (!layout.equals(lastLoggedLayout)) {
+            double hp = n.path("hp").isNumber() ? n.get("hp").asDouble() : Double.NaN;
+            if (!layout.equals(lastLoggedLayout) || (TEST_NO_SHUTDOWN && hp != lastLoggedHp)) {
                 lastLoggedLayout = layout;
-                System.out.println("sans: HP=" + hp + " Layout=" + layout);
+                lastLoggedHp = hp;
+                System.out.println("sans: HP=" + hp + " Layout=" + layout + " dead=" + n.path("dead").asBoolean());
             }
-            boolean inBattle = "BattleScreen".equals(layout);
-            if (inBattle && hp > 0) sawAliveInBattle = true; // Kampf hat wirklich begonnen
-            if (sawAliveInBattle && hp <= 0) { System.out.println("sans: Tod erkannt (HP=" + hp + ") -> Shutdown"); die(); }
+            if (n.path("dead").asBoolean(false) && !shutdownArmed) {
+                System.out.println("sans: Tod erkannt -> Shutdown");
+                die();
+            }
         } catch (Throwable ignored) { }
     }
 
@@ -310,6 +354,7 @@ public class SansFight {
     private void die() {
         if (shutdownArmed) return;
         shutdownArmed = true;
+        if (TEST_NO_SHUTDOWN) { System.out.println("sans: [TEST] die() -> KEIN echter Shutdown"); return; }
         // running bleibt true, damit Strg+G/stop() den Countdown noch abbrechen kann; die() ist via
         // shutdownArmed idempotent, weitere HP-Auswertungen tun also nichts mehr.
         try {
