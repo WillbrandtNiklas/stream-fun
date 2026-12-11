@@ -61,6 +61,15 @@ interface Video { id: string; title: string; channel: string; length: string; th
     </section>
 
     <section class="card">
+      <span class="label">Bosskampf (echt!)</span>
+      <div class="row">
+        <button class="hack" (click)="post('/api/boss-start', 'Bosskampf gestartet')">👾 Boss starten</button>
+        <button (click)="post('/api/boss-stop', 'Bosskampf abgebrochen')">🛑 Abbrechen</button>
+      </div>
+      <span class="hint">Super-Attacke = Alt+F4, Niederlage = echtes Herunterfahren. Abbruch am PC: Strg+G.</span>
+    </section>
+
+    <section class="card">
       <span class="label">Streiche & Lautstärke</span>
       <div class="row">
         <button (click)="post('/api/fake-shutdown', 'Fake-Herunterfahren läuft (10 s)')">💀 Fake-Herunterfahren</button>

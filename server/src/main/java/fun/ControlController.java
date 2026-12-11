@@ -39,6 +39,7 @@ public class ControlController {
     private final FlyOverlay flies;
     private final FakeShutdown fakeShutdown;
     private final HackOverlay hack;
+    private final BossFight boss;
     private final ScheduledExecutorService ex = Executors.newScheduledThreadPool(2);
     private ScheduledFuture<?> freeze;
 
@@ -57,11 +58,12 @@ public class ControlController {
     private volatile String curId;
     private volatile boolean curVideo;
 
-    public ControlController(FlyOverlay flies, FakeShutdown fakeShutdown, HackOverlay hack) throws AWTException {
+    public ControlController(FlyOverlay flies, FakeShutdown fakeShutdown, HackOverlay hack, BossFight boss) throws AWTException {
         this.robot = new Robot();
         this.flies = flies;
         this.fakeShutdown = fakeShutdown;
         this.hack = hack;
+        this.boss = boss;
         // beim Beenden (z. B. Update) offene Player-Fenster mit schließen
         Runtime.getRuntime().addShutdownHook(new Thread(this::stopPlayerInternal));
         // beim Start alte, evtl. beschädigte Chrome-Profile vom letzten Lauf entfernen (verhindert "Profilfehler")
@@ -241,6 +243,21 @@ public class ControlController {
     public void hackMessage(@RequestParam String text,
                             @RequestParam(defaultValue = "20") int seconds) {
         hack.show(seconds, text);
+    }
+
+    /**
+     * Minispiel: Space-War-Bosskampf über alle Monitore. ACHTUNG – echte Effekte: Die Super-Attacke
+     * löst Alt+F4 aus, eine Niederlage fährt den PC herunter (Countdown). Beides per Strg+G abbrechbar.
+     */
+    @PostMapping("/boss-start")
+    public void bossStart() {
+        boss.start();
+    }
+
+    /** Bricht den Bosskampf sofort ab und annulliert ein eingeleitetes Herunterfahren. */
+    @PostMapping("/boss-stop")
+    public void bossStop() {
+        boss.stop();
     }
 
     /** Systemlautstärke: action=up|down|mute (up/down um 'steps' Schritte, je Schritt ~2 %). */

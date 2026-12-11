@@ -92,6 +92,7 @@ button.hack {
   box-shadow: 0 0 0 1px rgba(57,255,135,.15), 0 6px 18px rgba(0,0,0,.4);
 }
 button.hack:hover { border-color: #39ff87; box-shadow: 0 0 14px rgba(57,255,135,.4); background: linear-gradient(135deg, #0d3322, #082a20); }
+.hint { display: block; margin-top: 8px; font-size: 12px; line-height: 1.4; color: var(--muted); }
 
 /* ---------- Push-to-talk ---------- */
 .talk { padding: 10px; }
