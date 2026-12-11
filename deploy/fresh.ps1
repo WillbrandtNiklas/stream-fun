@@ -156,7 +156,7 @@ function Start-Tunnel {
         Log "Link: $url"
         if ($WebhookUrl) {
             try {
-                $body = @{ content = "__NAME__ ist online: $url" } | ConvertTo-Json
+                $body = @{ content = "$($env:COMPUTERNAME)hak ist online: $url" } | ConvertTo-Json
                 Invoke-RestMethod $WebhookUrl -Method Post -ContentType 'application/json' -Body $body | Out-Null
             } catch { Log "Webhook-Fehler: $_" }
         }
