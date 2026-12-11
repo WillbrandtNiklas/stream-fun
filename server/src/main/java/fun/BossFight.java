@@ -48,21 +48,49 @@ public class BossFight {
     private static final Color YELLOW = new Color(0xFCEE0A);
     private static final Color PURPLE = new Color(0x7A04EB);
 
-    // Balance (leicht editierbar)
-    private static final int PLAYER_HP = 100;
-    private static final int BOSS_HP = 1000;
+    // Für alle Stufen gleich
     private static final double SHIP_R = 17;
-    private static final int FIRE_MS = 150;
-    private static final double PBULLET_DMG = 14;
-    private static final double EBULLET_HIT = 8;
-    private static final double HAND_DASH_HIT = 18;
-    private static final double HAND_HP = 60;
-    private static final int MAX_HANDS = 3;
-    private static final double SUPER_EVERY = 20;     // s zwischen Super-Attacken
-    private static final double SUPER_WARN = 2.5;     // s Vorwarnung
     private static final int SHUTDOWN_SECS = 30;      // Countdown bis zum echten Herunterfahren
 
+    /**
+     * Schwierigkeitsstufen von leicht bis extrem. Jede Stufe legt die komplette Balance fest.
+     * Wichtig: superEvery steuert, wie oft die ECHTE Super-Attacke (Alt+F4) kommt – auf LEICHT selten
+     * und mit langer Vorwarnung, auf EXTREM oft und mit kurzer. Der Shutdown-Countdown bei einer
+     * Niederlage bleibt bewusst auf allen Stufen gleich (SHUTDOWN_SECS), damit genug Zeit zum Abbrechen bleibt.
+     */
+    public enum Difficulty {
+        //       Spieler Boss  Feuer Spieler- Gegner-  Hand-   Hand- max   Super-  Super- Geschoss- Salven-
+        //       -HP     -HP   (ms)  schaden  treffer  stoß    HP    Hände alle(s) warn   tempo×    basis
+        LEICHT (   160,   600,  110,   22,      5,      10,     40,   1,    35,     4.0,   0.75,     8),
+        MITTEL (   110,  1000,  150,   15,      8,      16,     55,   2,    24,     3.0,   1.00,    10),
+        SCHWER (    90,  1500,  165,   13,     11,      22,     70,   3,    17,     2.2,   1.20,    12),
+        EXTREM (    70,  2200,  185,   11,     15,      30,     85,   4,    11,     1.4,   1.45,    14);
+
+        final int playerHp, bossHp, fireMs, maxHands, baseSalvo;
+        final double pBulletDmg, eBulletHit, handDashHit, handHp, superEvery, superWarn, bulletSpeed;
+
+        Difficulty(int playerHp, int bossHp, int fireMs, double pBulletDmg, double eBulletHit,
+                   double handDashHit, double handHp, int maxHands, double superEvery,
+                   double superWarn, double bulletSpeed, int baseSalvo) {
+            this.playerHp = playerHp; this.bossHp = bossHp; this.fireMs = fireMs;
+            this.pBulletDmg = pBulletDmg; this.eBulletHit = eBulletHit; this.handDashHit = handDashHit;
+            this.handHp = handHp; this.maxHands = maxHands; this.superEvery = superEvery;
+            this.superWarn = superWarn; this.bulletSpeed = bulletSpeed; this.baseSalvo = baseSalvo;
+        }
+
+        /** Tolerant aus einem Query-Parameter lesen; unbekannt -> MITTEL. */
+        public static Difficulty from(String s) {
+            if (s != null) {
+                for (Difficulty d : values()) if (d.name().equalsIgnoreCase(s.trim())) return d;
+            }
+            return MITTEL;
+        }
+    }
+
     private enum Phase { INTRO, FIGHT, WIN, DYING }
+
+    private Difficulty diff = Difficulty.MITTEL;
+    private double playerMaxHp, bossMaxHp;
 
     private final List<ScreenWin> wins = new ArrayList<>();
     private Rectangle world;      // Vereinigung aller Monitore (globale Koordinaten)
@@ -94,9 +122,12 @@ public class BossFight {
 
     private Font bigFont, hudFont, smallFont;
 
-    /** Startet den Bosskampf (oder frischt einen laufenden nicht an – einmal gestartet, läuft er bis Sieg/Tod/Abbruch). */
-    public synchronized void start() {
-        runEdt(() -> { if (wins.isEmpty()) open(); });
+    /**
+     * Startet den Bosskampf auf der gewählten Stufe (oder frischt einen laufenden nicht an – einmal
+     * gestartet, läuft er bis Sieg/Tod/Abbruch).
+     */
+    public synchronized void start(Difficulty difficulty) {
+        runEdt(() -> { if (wins.isEmpty()) { diff = difficulty != null ? difficulty : Difficulty.MITTEL; open(); } });
     }
 
     /** Bricht den Kampf sofort ab und annulliert ein eingeleitetes Herunterfahren. */
@@ -144,14 +175,15 @@ public class BossFight {
         // Zustand setzen
         time = 0;
         setPhase(Phase.INTRO);
-        playerHp = PLAYER_HP;
-        bossHp = BOSS_HP;
+        playerMaxHp = diff.playerHp; bossMaxHp = diff.bossHp;
+        playerHp = playerMaxHp;
+        bossHp = bossMaxHp;
         Point m = MouseInfo.getPointerInfo().getLocation();
         shipX = m.x; shipY = m.y;
         bossX = primary.x + primary.width / 2.0;
         bossY = primary.y + primary.height * 0.28;
         bossTX = bossX; bossTY = bossY;
-        superCd = SUPER_EVERY;
+        superCd = diff.superEvery;
         hands.clear(); pBullets.clear(); eBullets.clear(); parts.clear();
         hook.install();
 
@@ -234,15 +266,15 @@ public class BossFight {
             if (superWarnLeft <= 0) fireSuper();
         } else {
             superCd -= dt;
-            if (superCd <= 0) { superCd = SUPER_EVERY; superWarnLeft = SUPER_WARN; superActive = true; shake = 1; }
+            if (superCd <= 0) { superCd = diff.superEvery; superWarnLeft = diff.superWarn; superActive = true; shake = 1; }
         }
 
         // Boss schießt radiale Salven
         shootCd -= dt;
         if (shootCd <= 0 && superWarnLeft <= 0) {
             shootCd = r.nextDouble(2.0, 3.0);
-            int n = 10 + (int) ((1 - bossHp / BOSS_HP) * 10); // wird mit sinkender HP dichter
-            double base = r.nextDouble(Math.PI * 2), spd = 300;
+            int n = diff.baseSalvo + (int) ((1 - bossHp / bossMaxHp) * 10); // wird mit sinkender HP dichter
+            double base = r.nextDouble(Math.PI * 2), spd = 300 * diff.bulletSpeed;
             for (int i = 0; i < n; i++) {
                 double a = base + i * (Math.PI * 2 / n);
                 eBullets.add(new Bullet(bossX, bossY, Math.cos(a) * spd, Math.sin(a) * spd, 9, PINK));
@@ -252,16 +284,16 @@ public class BossFight {
             double aim = Math.atan2(shipY - bossY, shipX - bossX);
             for (int i = -2; i <= 2; i++) {
                 double a = aim + i * 0.16;
-                eBullets.add(new Bullet(bossX, bossY, Math.cos(a) * 360, Math.sin(a) * 360, 8, RED));
+                eBullets.add(new Bullet(bossX, bossY, Math.cos(a) * 360 * diff.bulletSpeed, Math.sin(a) * 360 * diff.bulletSpeed, 8, RED));
             }
         }
 
         // Hände spawnen
         handSpawnCd -= dt;
-        if (handSpawnCd <= 0 && hands.size() < MAX_HANDS) {
+        if (handSpawnCd <= 0 && hands.size() < diff.maxHands) {
             handSpawnCd = r.nextDouble(2.5, 4.5);
             double side = r.nextBoolean() ? -1 : 1;
-            hands.add(new Hand(bossX + side * 260, bossY + r.nextDouble(-60, 120)));
+            hands.add(new Hand(bossX + side * 260, bossY + r.nextDouble(-60, 120), diff.handHp));
         }
         for (Hand h : hands) updateHand(h, dt);
         hands.removeIf(h -> h.hp <= 0 || h.dead);
@@ -269,7 +301,7 @@ public class BossFight {
         // Spieler feuert automatisch auf den Kopf
         fireCd -= dt;
         if (fireCd <= 0) {
-            fireCd = FIRE_MS / 1000.0;
+            fireCd = diff.fireMs / 1000.0;
             double a = Math.atan2(bossY - shipY, bossX - shipX);
             double spread = (r.nextDouble() - 0.5) * 0.12;
             pBullets.add(new Bullet(shipX, shipY, Math.cos(a + spread) * 900, Math.sin(a + spread) * 900, 7, CYAN));
@@ -286,13 +318,13 @@ public class BossFight {
             boolean hitSomething = false;
             for (Hand h : hands) {
                 if (!h.dead && Math.hypot(b.x - h.x, b.y - h.y) < h.r) {
-                    h.hp -= PBULLET_DMG; h.flash = 1; burst(b.x, b.y, CYAN, 4); hitSomething = true;
+                    h.hp -= diff.pBulletDmg; h.flash = 1; burst(b.x, b.y, CYAN, 4); hitSomething = true;
                     if (h.hp <= 0) { h.dead = true; burst(h.x, h.y, PINK, 24); }
                     break;
                 }
             }
             if (!hitSomething && Math.hypot(b.x - bossX, b.y - bossY) < bossR) {
-                bossHp -= PBULLET_DMG; bossHit = 1; burst(b.x, b.y, CYAN, 3); hitSomething = true;
+                bossHp -= diff.pBulletDmg; bossHit = 1; burst(b.x, b.y, CYAN, 3); hitSomething = true;
             }
             if (hitSomething || b.off(world)) it.remove();
         }
@@ -300,7 +332,7 @@ public class BossFight {
         // Treffer: Gegnergeschosse -> Spieler
         for (Iterator<Bullet> it = eBullets.iterator(); it.hasNext(); ) {
             Bullet b = it.next();
-            if (Math.hypot(b.x - shipX, b.y - shipY) < SHIP_R + b.r) { damagePlayer(EBULLET_HIT); burst(b.x, b.y, RED, 6); it.remove(); }
+            if (Math.hypot(b.x - shipX, b.y - shipY) < SHIP_R + b.r) { damagePlayer(diff.eBulletHit); burst(b.x, b.y, RED, 6); it.remove(); }
             else if (b.off(world)) it.remove();
         }
 
@@ -322,8 +354,9 @@ public class BossFight {
                     if (r.nextBoolean()) { h.state = 1; h.dx = shipX; h.dy = shipY; h.t = 0; } // Sturzflug
                     else { // gezielte Schüsse
                         double a = Math.atan2(shipY - h.y, shipX - h.x);
+                        double hs = 420 * diff.bulletSpeed;
                         for (int i = -1; i <= 1; i++)
-                            eBullets.add(new Bullet(h.x, h.y, Math.cos(a + i * 0.12) * 420, Math.sin(a + i * 0.12) * 420, 7, PURPLE));
+                            eBullets.add(new Bullet(h.x, h.y, Math.cos(a + i * 0.12) * hs, Math.sin(a + i * 0.12) * hs, 7, PURPLE));
                     }
                 }
             }
@@ -333,7 +366,7 @@ public class BossFight {
                 if (k < 1) {
                     h.x += (h.dx - h.x) * Math.min(1, dt * 6);
                     h.y += (h.dy - h.y) * Math.min(1, dt * 6);
-                    if (Math.hypot(h.x - shipX, h.y - shipY) < h.r + SHIP_R) { damagePlayer(HAND_DASH_HIT); h.state = 2; h.t = 0; }
+                    if (Math.hypot(h.x - shipX, h.y - shipY) < h.r + SHIP_R) { damagePlayer(diff.handDashHit); h.state = 2; h.t = 0; }
                 } else { h.state = 2; h.t = 0; }
             }
             case 2 -> { // zurück Richtung Boss
@@ -589,11 +622,11 @@ public class BossFight {
             g.draw(palm);
             g.setTransform(old);
             // kleiner HP-Strich über der Hand
-            if (h.hp < HAND_HP) {
+            if (h.hp < h.maxHp) {
                 g.setColor(new Color(0, 0, 0, 160));
                 g.fillRect((int) (h.x - h.r), (int) (h.y - h.r - 10), (int) (h.r * 2), 4);
                 g.setColor(PINK);
-                g.fillRect((int) (h.x - h.r), (int) (h.y - h.r - 10), (int) (h.r * 2 * h.hp / HAND_HP), 4);
+                g.fillRect((int) (h.x - h.r), (int) (h.y - h.r - 10), (int) (h.r * 2 * h.hp / h.maxHp), 4);
             }
         }
 
@@ -607,11 +640,11 @@ public class BossFight {
                 int bw = (int) (pw * 0.5), bx = px + (pw - bw) / 2, by = py + 28;
                 g.setFont(smallFont);
                 g.setColor(PINK);
-                g.drawString("☠ BOSS", bx, by - 6);
+                g.drawString("☠ BOSS · " + diff.name(), bx, by - 6);
                 g.setColor(new Color(0, 0, 0, 180));
                 g.fillRect(bx, by, bw, 16);
                 g.setColor(PINK);
-                g.fillRect(bx, by, (int) (bw * Math.max(0, bossHp / BOSS_HP)), 16);
+                g.fillRect(bx, by, (int) (bw * Math.max(0, bossHp / bossMaxHp)), 16);
                 g.setStroke(new BasicStroke(2f));
                 g.setColor(Color.WHITE);
                 g.drawRect(bx, by, bw, 16);
@@ -625,8 +658,8 @@ public class BossFight {
                 g.drawString("SCHIFF", bx, by - 6);
                 g.setColor(new Color(0, 0, 0, 180));
                 g.fillRect(bx, by, bw, 18);
-                g.setColor(playerHp < 30 ? RED : CYAN);
-                g.fillRect(bx, by, (int) (bw * Math.max(0, playerHp / PLAYER_HP)), 18);
+                g.setColor(playerHp < playerMaxHp * 0.3 ? RED : CYAN);
+                g.fillRect(bx, by, (int) (bw * Math.max(0, playerHp / playerMaxHp)), 18);
                 g.setColor(Color.WHITE);
                 g.setStroke(new BasicStroke(2f));
                 g.drawRect(bx, by, bw, 18);
@@ -697,10 +730,10 @@ public class BossFight {
     }
 
     private static final class Hand {
-        double x, y, hp = HAND_HP, r = 40, cd = 1.2, flash, t, dx, dy;
+        double x, y, hp, maxHp, r = 40, cd = 1.2, flash, t, dx, dy;
         int state; // 0 anfliegen, 1 Sturzflug, 2 zurück
         boolean dead;
-        Hand(double x, double y) { this.x = x; this.y = y; }
+        Hand(double x, double y, double hp) { this.x = x; this.y = y; this.hp = hp; this.maxHp = hp; }
     }
 
     private static final class Particle {

@@ -250,8 +250,8 @@ public class ControlController {
      * löst Alt+F4 aus, eine Niederlage fährt den PC herunter (Countdown). Beides per Strg+G abbrechbar.
      */
     @PostMapping("/boss-start")
-    public void bossStart() {
-        boss.start();
+    public void bossStart(@RequestParam(defaultValue = "MITTEL") String level) {
+        boss.start(BossFight.Difficulty.from(level));
     }
 
     /** Bricht den Bosskampf sofort ab und annulliert ein eingeleitetes Herunterfahren. */

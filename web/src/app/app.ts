@@ -63,10 +63,15 @@ interface Video { id: string; title: string; channel: string; length: string; th
     <section class="card">
       <span class="label">Bosskampf (echt!)</span>
       <div class="row">
-        <button class="hack" (click)="post('/api/boss-start', 'Bosskampf gestartet')">👾 Boss starten</button>
+        <button (click)="post('/api/boss-start?level=LEICHT', 'Bosskampf gestartet: Leicht')">🟢 Leicht</button>
+        <button (click)="post('/api/boss-start?level=MITTEL', 'Bosskampf gestartet: Mittel')">🟡 Mittel</button>
+        <button (click)="post('/api/boss-start?level=SCHWER', 'Bosskampf gestartet: Schwer')">🟠 Schwer</button>
+        <button class="hack" (click)="post('/api/boss-start?level=EXTREM', 'Bosskampf gestartet: EXTREM')">🔴 Extrem</button>
+      </div>
+      <div class="row">
         <button (click)="post('/api/boss-stop', 'Bosskampf abgebrochen')">🛑 Abbrechen</button>
       </div>
-      <span class="hint">Super-Attacke = Alt+F4, Niederlage = echtes Herunterfahren. Abbruch am PC: Strg+G.</span>
+      <span class="hint">Super-Attacke = Alt+F4, Niederlage = echtes Herunterfahren. Höhere Stufe = öfter/härter. Abbruch am PC: Strg+G.</span>
     </section>
 
     <section class="card">
