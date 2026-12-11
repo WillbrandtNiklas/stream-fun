@@ -240,15 +240,9 @@ export class App implements OnInit {
       this.status.set('Live beendet');
       return;
     }
-    // Übertragung erst nach Zustimmung am Server-PC starten
-    this.status.set('Warte auf Zustimmung am PC…');
-    try {
-      const r = await fetch('/api/screen-consent', { method: 'POST' });
-      if (!r.ok) { this.status.set('Übertragung wurde am PC abgelehnt'); return; }
-      this.liveSrc.set('/api/screen-stream?t=' + Date.now());
-      this.live.set(true);
-      this.status.set('Live…');
-    } catch { this.status.set('Server nicht erreichbar'); }
+    this.liveSrc.set('/api/screen-stream?t=' + Date.now());
+    this.live.set(true);
+    this.status.set('Live…');
   }
 
   async screenshot() {
