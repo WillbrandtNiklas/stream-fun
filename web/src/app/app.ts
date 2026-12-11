@@ -49,6 +49,18 @@ interface Video { id: string; title: string; channel: string; length: string; th
     </section>
 
     <section class="card">
+      <span class="label">Hack & Nachrichten</span>
+      <div class="row">
+        <button class="hack" (click)="post('/api/fake-hack', 'Fake-Hack läuft (15 s)')">👾 Fake-Hack starten</button>
+      </div>
+      <div class="row">
+        <input class="search" type="text" placeholder="Nachricht an den PC…" [value]="hackMsg"
+          (input)="hackMsg = $any($event.target).value" (keydown.enter)="sendMessage()">
+        <button class="primary" (click)="sendMessage()">📨 Senden</button>
+      </div>
+    </section>
+
+    <section class="card">
       <span class="label">Streiche & Lautstärke</span>
       <div class="row">
         <button (click)="post('/api/fake-shutdown', 'Fake-Herunterfahren läuft (10 s)')">💀 Fake-Herunterfahren</button>
@@ -136,6 +148,7 @@ export class App implements OnInit {
   talking = signal(false);
   listening = signal(false);
   secs = 10;
+  hackMsg = '';
   enc = encodeURIComponent;
   private ws?: WebSocket;
   private ctx?: AudioContext;
@@ -173,6 +186,13 @@ export class App implements OnInit {
     await this.post('/api/youtube/play?id=' + v.id + '&video=' + video,
       v.title + (video ? ' läuft (Vollbild)' : ' läuft (nur Ton)'));
     this.selected.set(null);
+  }
+
+  async sendMessage() {
+    const t = this.hackMsg.trim();
+    if (!t) return;
+    await this.post('/api/hack-message?text=' + encodeURIComponent(t), 'Nachricht gesendet');
+    this.hackMsg = '';
   }
 
   async post(url: string, msg: string) {

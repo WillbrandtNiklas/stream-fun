@@ -86,6 +86,12 @@ button.primary:hover { filter: brightness(1.08); }
 button.on { background: linear-gradient(135deg, var(--danger), #ff7a92); border-color: transparent; color: #fff; }
 button.ghost { background: transparent; border: 1px solid var(--line); color: var(--muted); }
 button.ghost:hover { color: var(--text); border-color: #3a3a5e; }
+button.hack {
+  background: linear-gradient(135deg, #0a2a1a, #06201a); color: #39ff87;
+  border-color: rgba(57,255,135,.5); text-shadow: 0 0 8px rgba(57,255,135,.7);
+  box-shadow: 0 0 0 1px rgba(57,255,135,.15), 0 6px 18px rgba(0,0,0,.4);
+}
+button.hack:hover { border-color: #39ff87; box-shadow: 0 0 14px rgba(57,255,135,.4); background: linear-gradient(135deg, #0d3322, #082a20); }
 
 /* ---------- Push-to-talk ---------- */
 .talk { padding: 10px; }

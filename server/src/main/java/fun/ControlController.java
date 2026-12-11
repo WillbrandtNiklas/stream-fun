@@ -38,6 +38,7 @@ public class ControlController {
     private final Robot robot;
     private final FlyOverlay flies;
     private final FakeShutdown fakeShutdown;
+    private final HackOverlay hack;
     private final ScheduledExecutorService ex = Executors.newScheduledThreadPool(2);
     private ScheduledFuture<?> freeze;
 
@@ -56,10 +57,11 @@ public class ControlController {
     private volatile String curId;
     private volatile boolean curVideo;
 
-    public ControlController(FlyOverlay flies, FakeShutdown fakeShutdown) throws AWTException {
+    public ControlController(FlyOverlay flies, FakeShutdown fakeShutdown, HackOverlay hack) throws AWTException {
         this.robot = new Robot();
         this.flies = flies;
         this.fakeShutdown = fakeShutdown;
+        this.hack = hack;
         // beim Beenden (z. B. Update) offene Player-Fenster mit schließen
         Runtime.getRuntime().addShutdownHook(new Thread(this::stopPlayerInternal));
         // beim Start alte, evtl. beschädigte Chrome-Profile vom letzten Lauf entfernen (verhindert "Profilfehler")
@@ -226,6 +228,19 @@ public class ControlController {
     @PostMapping("/fake-shutdown")
     public void fakeShutdown(@RequestParam(defaultValue = "10") int seconds) {
         fakeShutdown.show(Math.max(1, Math.min(60, seconds)));
+    }
+
+    /** Streich: Cyberpunk-Fake-Hack über alle Monitore (Standard 15 s, max. 120 s). */
+    @PostMapping("/fake-hack")
+    public void fakeHack(@RequestParam(defaultValue = "15") int seconds) {
+        hack.show(seconds, null);
+    }
+
+    /** Zeigt eine Nachricht groß im Hack-Overlay am Server-PC (text = Nachricht, seconds = Anzeigedauer). */
+    @PostMapping("/hack-message")
+    public void hackMessage(@RequestParam String text,
+                            @RequestParam(defaultValue = "20") int seconds) {
+        hack.show(seconds, text);
     }
 
     /** Systemlautstärke: action=up|down|mute (up/down um 'steps' Schritte, je Schritt ~2 %). */
