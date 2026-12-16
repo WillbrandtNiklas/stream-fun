@@ -8,7 +8,6 @@ param(
     [int]   $Port = 8099,
     [string]$Repo = 'WillbrandtNiklas/stream-fun',
     [string]$Asset = 'SheesheoHak.zip',
-    [string]$WebhookUrl = '',
     [string]$WorkerUrl = 'https://status.sheesheo.de',
     [string]$InstallSecret = ''
 )
@@ -52,12 +51,11 @@ New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 
 $agent = @'
 # __NAME__ Watchdog: laedt die neueste Version, startet den Server (unsichtbar, Port __PORT__),
-# startet den Cloudflare-Tunnel (feste URL), meldet den Link und startet alles neu, wenn etwas beendet wird.
+# startet den Cloudflare-Tunnel (registriert sich beim Worker) und startet alles neu, wenn etwas beendet wird.
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'   # sonst ist Invoke-WebRequest bei grossen Dateien extrem langsam
 
 $Repo          = '__REPO__'
-$WebhookUrl    = '__WEBHOOK__'
 $WorkerUrl     = '__WORKERURL__'
 $InstallSecret = '__INSTALLSECRET__'
 $Port          = __PORT__
@@ -173,13 +171,7 @@ function Start-Tunnel {
     }
     if ($connected) {
         Set-Content $LinkFile $url
-        Log "Link: $url"
-        if ($WebhookUrl) {
-            try {
-                $body = @{ content = "$($env:COMPUTERNAME)hak ist online: $url" } | ConvertTo-Json
-                Invoke-RestMethod $WebhookUrl -Method Post -ContentType 'application/json' -Body $body | Out-Null
-            } catch { Log "Webhook-Fehler: $_" }
-        }
+        Log "Link: $url (online)"
     } else { Log "Tunnel nicht verbunden (cf.err pruefen)" }
     return $p
 }
@@ -237,7 +229,7 @@ while ($true) {
     Start-Sleep 2
 }
 '@
-$agent = $agent.Replace('__REPO__',$Repo).Replace('__WEBHOOK__',$WebhookUrl).Replace('__WORKERURL__',$WorkerUrl).Replace('__INSTALLSECRET__',$InstallSecret).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)
+$agent = $agent.Replace('__REPO__',$Repo).Replace('__WORKERURL__',$WorkerUrl).Replace('__INSTALLSECRET__',$InstallSecret).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)
 Set-Content (Join-Path $Dir 'agent.ps1') $agent -Encoding UTF8
 
 $ensure = @'
