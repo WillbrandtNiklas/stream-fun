@@ -9,7 +9,8 @@ param(
     [string]$Repo = 'WillbrandtNiklas/stream-fun',
     [string]$Asset = 'SheesheoHak.zip',
     [string]$WebhookUrl = '',
-    [string]$NgrokToken = ''
+    [string]$TunnelToken = '',
+    [string]$PublicUrl = 'https://theo.sheesheo.de'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,7 +35,7 @@ foreach ($t in 'TheoHak','SheesheoHak','StreamFun') {
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     $_.CommandLine -match 'agent\.ps1|ensure\.ps1|remote-fun\.jar'
 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Get-Process SheesheoHak,TheoHak,cloudflared,ngrok -ErrorAction SilentlyContinue |
+Get-Process SheesheoHak,TheoHak,cloudflared -ErrorAction SilentlyContinue |
     Stop-Process -Force -ErrorAction SilentlyContinue
 # Prozesse auf dem (neuen und alten) Port freiraeumen
 foreach ($p in @($Port,8080)) {
@@ -51,15 +52,16 @@ New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 
 $agent = @'
 # __NAME__ Watchdog: laedt die neueste Version, startet den Server (unsichtbar, Port __PORT__),
-# startet den ngrok-Tunnel, meldet den Link und startet alles neu, wenn etwas beendet wird.
+# startet den Cloudflare-Tunnel (feste URL), meldet den Link und startet alles neu, wenn etwas beendet wird.
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'   # sonst ist Invoke-WebRequest bei grossen Dateien extrem langsam
 
-$Repo       = '__REPO__'
-$WebhookUrl = '__WEBHOOK__'
-$NgrokToken = '__NGROKTOKEN__'
-$Port       = __PORT__
-$Asset      = '__ASSET__'
+$Repo        = '__REPO__'
+$WebhookUrl  = '__WEBHOOK__'
+$TunnelToken = '__TUNNELTOKEN__'
+$PublicUrl   = '__PUBLICURL__'
+$Port        = __PORT__
+$Asset       = '__ASSET__'
 
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
@@ -70,7 +72,7 @@ $App      = Join-Path $Dir 'SheesheoHak'
 $Exe      = Join-Path $App 'SheesheoHak.exe'
 $VerFile  = Join-Path $Dir 'version.txt'
 $LinkFile = Join-Path $Dir 'link.txt'
-$Ng       = Join-Path $Dir 'ngrok.exe'
+$Cf       = Join-Path $Dir 'cloudflared.exe'
 
 function Log($m) {
     try { Add-Content (Join-Path $Dir 'agent.log') ((Get-Date -Format s) + ' ' + $m) } catch {}
@@ -133,56 +135,48 @@ function Update-App {
 }
 
 function Start-Tunnel {
-    $errLog = Join-Path $Dir 'ng.err'; $outLog = Join-Path $Dir 'ng.out'
+    $errLog = Join-Path $Dir 'cf.err'; $outLog = Join-Path $Dir 'cf.out'
     Remove-Item $errLog, $outLog -ErrorAction SilentlyContinue
-    if (-not $NgrokToken) { Log "Kein ngrok-Authtoken gesetzt (bei Installation -NgrokToken angeben)"; return $null }
-    $env:NGROK_AUTHTOKEN = $NgrokToken
+    if (-not $TunnelToken) { Log "Kein Tunnel-Token gesetzt (bei Installation -TunnelToken angeben)"; return $null }
     Log "Starte Tunnel ..."
     $p = $null
     try {
-        $p = Start-Process -FilePath $Ng `
-            -ArgumentList @('http', "$Port", '--log', 'stdout') `
+        # Named Tunnel mit Token: feste URL ($PublicUrl), die Route (Hostname -> localhost) liegt in Cloudflare.
+        $p = Start-Process -FilePath $Cf `
+            -ArgumentList @('tunnel', '--no-autoupdate', 'run', '--token', $TunnelToken) `
             -WindowStyle Hidden -PassThru -RedirectStandardError $errLog -RedirectStandardOutput $outLog
     } catch { Log "Tunnel-Start-Fehler: $_"; return $null }
-    $url = $null
-    for ($i = 0; $i -lt 90; $i++) {
+    # auf registrierte Verbindung warten (bis 60s)
+    $connected = $false
+    for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 1000
-        # oeffentliche URL ueber die lokale ngrok-API holen (127.0.0.1:4040)
-        try {
-            $api = Invoke-RestMethod 'http://127.0.0.1:4040/api/tunnels' -TimeoutSec 3
-            $t = $api.tunnels | Where-Object { $_.public_url -like 'https://*' } | Select-Object -First 1
-            if ($t) { $url = $t.public_url; break }
-        } catch {}
-        if ($p -and $p.HasExited) { Log "Tunnel-Prozess sofort beendet (ng.err pruefen)"; break }
+        $txt = Get-Content $errLog -Raw -ErrorAction SilentlyContinue
+        if ($txt -match 'Registered tunnel connection') { $connected = $true; break }
+        if ($p -and $p.HasExited) { Log "Tunnel-Prozess sofort beendet (cf.err pruefen)"; break }
     }
-    if ($url) {
-        Set-Content $LinkFile $url
-        Log "Link: $url"
+    if ($connected) {
+        Set-Content $LinkFile $PublicUrl
+        Log "Link: $PublicUrl"
         if ($WebhookUrl) {
             try {
-                $body = @{ content = "$($env:COMPUTERNAME)hak ist online: $url" } | ConvertTo-Json
+                $body = @{ content = "$($env:COMPUTERNAME)hak ist online: $PublicUrl" } | ConvertTo-Json
                 Invoke-RestMethod $WebhookUrl -Method Post -ContentType 'application/json' -Body $body | Out-Null
             } catch { Log "Webhook-Fehler: $_" }
         }
-    } else { Log "Kein ngrok-Link gefunden (ng.err pruefen)" }
+    } else { Log "Tunnel nicht verbunden (cf.err pruefen)" }
     return $p
 }
 
-function Ensure-Ngrok {
-    # kaputte/abgebrochene Datei verwerfen und neu laden (ngrok.exe ist ~30 MB)
-    if ((Test-Path $Ng) -and (Get-Item $Ng).Length -gt 5MB) { return }
-    if (Test-Path $Ng) { Log "ngrok unvollstaendig ($([math]::Round((Get-Item $Ng).Length/1MB)) MB) -> neu laden"; Remove-Item $Ng -Force -ErrorAction SilentlyContinue }
-    Log "Lade ngrok ..."
-    $zip = Join-Path $Dir 'ngrok.zip'
-    if (Get-File 'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip' $zip) {
-        try { Expand-Archive -Path $zip -DestinationPath $Dir -Force } catch { Log "ngrok entpacken fehlgeschlagen: $_" }
-        Remove-Item $zip -Force -ErrorAction SilentlyContinue
-    }
-    if ((Test-Path $Ng) -and (Get-Item $Ng).Length -gt 5MB) {
-        Log "ngrok geladen"
+function Ensure-Cloudflared {
+    # kaputte/abgebrochene Datei (cloudflared ist ~50-70 MB) verwerfen und neu laden
+    if ((Test-Path $Cf) -and (Get-Item $Cf).Length -gt 20MB) { return }
+    if (Test-Path $Cf) { Log "cloudflared unvollstaendig ($([math]::Round((Get-Item $Cf).Length/1MB)) MB) -> neu laden"; Remove-Item $Cf -Force -ErrorAction SilentlyContinue }
+    Log "Lade cloudflared ..."
+    if ((Get-File 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' $Cf) -and (Get-Item $Cf).Length -gt 20MB) {
+        Log "cloudflared geladen"
     } else {
-        Log "ngrok-Download fehlgeschlagen/unvollstaendig"
-        Remove-Item $Ng -Force -ErrorAction SilentlyContinue
+        Log "cloudflared-Download fehlgeschlagen/unvollstaendig"
+        Remove-Item $Cf -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -207,16 +201,16 @@ while ($true) {
         Start-Sleep 3
     }
 
-    Ensure-Ngrok
+    Ensure-Cloudflared
     $tunnel = $null
-    if (Test-Path $Ng) { $tunnel = Start-Tunnel }
+    if (Test-Path $Cf) { $tunnel = Start-Tunnel }
 
     while ($true) {
         Start-Sleep 3
         if ($java -and $java.HasExited) { break }                 # eigener Server weg
         if (-not $java -and -not (Test-Port $Port)) { break }      # adoptierter Server weg
-        if (-not (Test-Path $Ng)) { Ensure-Ngrok }
-        if (-not $tunnel -and (Test-Path $Ng)) { $tunnel = Start-Tunnel }
+        if (-not (Test-Path $Cf)) { Ensure-Cloudflared }
+        if (-not $tunnel -and (Test-Path $Cf)) { $tunnel = Start-Tunnel }
         elseif ($tunnel -and $tunnel.HasExited) { Log "Tunnel weg -> neu"; $tunnel = Start-Tunnel }
     }
     Log "Server/Port weg -> Neustart in 2s"
@@ -226,7 +220,7 @@ while ($true) {
     Start-Sleep 2
 }
 '@
-$agent = $agent.Replace('__REPO__',$Repo).Replace('__WEBHOOK__',$WebhookUrl).Replace('__NGROKTOKEN__',$NgrokToken).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)
+$agent = $agent.Replace('__REPO__',$Repo).Replace('__WEBHOOK__',$WebhookUrl).Replace('__TUNNELTOKEN__',$TunnelToken).Replace('__PUBLICURL__',$PublicUrl).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)
 Set-Content (Join-Path $Dir 'agent.ps1') $agent -Encoding UTF8
 
 $ensure = @'
