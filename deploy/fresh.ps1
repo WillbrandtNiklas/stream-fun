@@ -138,7 +138,7 @@ function Start-Tunnel {
     $p = $null
     try {
         $p = Start-Process -FilePath $Cf `
-            -ArgumentList @('tunnel', '--url', "http://localhost:$Port", '--no-autoupdate', '--logfile', $cfLog) `
+            -ArgumentList @('tunnel', '--url', "http://localhost:$Port", '--no-autoupdate', '--protocol', 'http2', '--edge-ip-version', '4', '--logfile', $cfLog) `
             -WindowStyle Hidden -PassThru -RedirectStandardError $errLog -RedirectStandardOutput $outLog
     } catch { Log "Tunnel-Start-Fehler: $_"; return $null }
     $url = $null
