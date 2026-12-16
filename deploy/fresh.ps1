@@ -9,8 +9,8 @@ param(
     [string]$Repo = 'WillbrandtNiklas/stream-fun',
     [string]$Asset = 'SheesheoHak.zip',
     [string]$WebhookUrl = '',
-    [string]$TunnelToken = '',
-    [string]$PublicUrl = 'https://theo.sheesheo.de'
+    [string]$WorkerUrl = 'https://status.sheesheo.de',
+    [string]$InstallSecret = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,12 +56,12 @@ $agent = @'
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'   # sonst ist Invoke-WebRequest bei grossen Dateien extrem langsam
 
-$Repo        = '__REPO__'
-$WebhookUrl  = '__WEBHOOK__'
-$TunnelToken = '__TUNNELTOKEN__'
-$PublicUrl   = '__PUBLICURL__'
-$Port        = __PORT__
-$Asset       = '__ASSET__'
+$Repo          = '__REPO__'
+$WebhookUrl    = '__WEBHOOK__'
+$WorkerUrl     = '__WORKERURL__'
+$InstallSecret = '__INSTALLSECRET__'
+$Port          = __PORT__
+$Asset         = '__ASSET__'
 
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
@@ -134,16 +134,33 @@ function Update-App {
     } catch { Log "Update-Fehler: $_" }
 }
 
+$script:Reg = $null
+function Get-Reg {
+    # Registriert DIESEN PC (Name = COMPUTERNAME) beim Worker und bekommt {token, url} zurueck.
+    # Idempotent (gleicher PC -> gleicher Tunnel). Ergebnis wird gecached.
+    if ($script:Reg) { return $script:Reg }
+    if (-not $WorkerUrl -or -not $InstallSecret) { Log "WorkerUrl/InstallSecret fehlt - keine Registrierung"; return $null }
+    try {
+        $body = @{ name = $env:COMPUTERNAME; secret = $InstallSecret } | ConvertTo-Json
+        $r = Invoke-RestMethod ($WorkerUrl.TrimEnd('/') + '/register') -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 30
+        if ($r.ok -and $r.token -and $r.url) { $script:Reg = $r; Log "Registriert als $($r.name) -> $($r.url)"; return $r }
+        Log "Register fehlgeschlagen: $(try { $r | ConvertTo-Json -Compress } catch { '?' })"
+    } catch { Log "Register-Fehler: $_" }
+    return $null
+}
+
 function Start-Tunnel {
     $errLog = Join-Path $Dir 'cf.err'; $outLog = Join-Path $Dir 'cf.out'
     Remove-Item $errLog, $outLog -ErrorAction SilentlyContinue
-    if (-not $TunnelToken) { Log "Kein Tunnel-Token gesetzt (bei Installation -TunnelToken angeben)"; return $null }
+    $reg = Get-Reg
+    if (-not $reg) { Log "Keine Registrierung - Tunnel nicht gestartet"; return $null }
+    $token = $reg.token; $url = $reg.url
     Log "Starte Tunnel ..."
     $p = $null
     try {
-        # Named Tunnel mit Token: feste URL ($PublicUrl), die Route (Hostname -> localhost) liegt in Cloudflare.
+        # Named Tunnel mit Token vom Worker; Route (Hostname -> localhost) liegt in Cloudflare.
         $p = Start-Process -FilePath $Cf `
-            -ArgumentList @('tunnel', '--no-autoupdate', 'run', '--token', $TunnelToken) `
+            -ArgumentList @('tunnel', '--no-autoupdate', 'run', '--token', $token) `
             -WindowStyle Hidden -PassThru -RedirectStandardError $errLog -RedirectStandardOutput $outLog
     } catch { Log "Tunnel-Start-Fehler: $_"; return $null }
     # auf registrierte Verbindung warten (bis 60s)
@@ -155,11 +172,11 @@ function Start-Tunnel {
         if ($p -and $p.HasExited) { Log "Tunnel-Prozess sofort beendet (cf.err pruefen)"; break }
     }
     if ($connected) {
-        Set-Content $LinkFile $PublicUrl
-        Log "Link: $PublicUrl"
+        Set-Content $LinkFile $url
+        Log "Link: $url"
         if ($WebhookUrl) {
             try {
-                $body = @{ content = "$($env:COMPUTERNAME)hak ist online: $PublicUrl" } | ConvertTo-Json
+                $body = @{ content = "$($env:COMPUTERNAME)hak ist online: $url" } | ConvertTo-Json
                 Invoke-RestMethod $WebhookUrl -Method Post -ContentType 'application/json' -Body $body | Out-Null
             } catch { Log "Webhook-Fehler: $_" }
         }
@@ -220,7 +237,7 @@ while ($true) {
     Start-Sleep 2
 }
 '@
-$agent = $agent.Replace('__REPO__',$Repo).Replace('__WEBHOOK__',$WebhookUrl).Replace('__TUNNELTOKEN__',$TunnelToken).Replace('__PUBLICURL__',$PublicUrl).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)
+$agent = $agent.Replace('__REPO__',$Repo).Replace('__WEBHOOK__',$WebhookUrl).Replace('__WORKERURL__',$WorkerUrl).Replace('__INSTALLSECRET__',$InstallSecret).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)
 Set-Content (Join-Path $Dir 'agent.ps1') $agent -Encoding UTF8
 
 $ensure = @'
