@@ -51,7 +51,8 @@ interface Video { id: string; title: string; channel: string; length: string; th
     <section class="card">
       <span class="label">Hack & Nachrichten</span>
       <div class="row">
-        <button class="hack" (click)="post('/api/fake-hack', 'Fake-Hack läuft (15 s)')">👾 Fake-Hack starten</button>
+        <button class="hack" (click)="post('/api/fake-hack?count=' + hackCount, 'Fake-Hack läuft (' + hackCount + ' Fenster)')">👾 Fake-Hack starten</button>
+        <span class="field"><input type="number" min="1" max="6" [value]="hackCount" (input)="hackCount = +$any($event.target).value"> Fenster</span>
       </div>
       <div class="row">
         <input class="search" type="text" placeholder="Nachricht an den PC…" [value]="hackMsg"
@@ -171,6 +172,7 @@ export class App implements OnInit {
   talking = signal(false);
   listening = signal(false);
   secs = 10;
+  hackCount = 1;
   hackMsg = '';
   enc = encodeURIComponent;
   private ws?: WebSocket;

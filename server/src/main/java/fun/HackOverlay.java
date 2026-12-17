@@ -143,12 +143,20 @@ public class HackOverlay {
     private final List<Msg> msgs = new ArrayList<>();
     private Font msgFont, msgTitleFont, msgKanaFont, msgTagFont;
 
-    /** Zeigt den Fake-Hack für 'seconds' Sekunden. 'msg' optional (eigenes Nachrichtenfenster). */
+    /** Zeigt den Fake-Hack für 'seconds' Sekunden. 'msg' optional (eigenes Nachrichtenfenster).
+     *  Backdrop mit allen Terminal-Fenstern (für Nachrichten). */
     public synchronized void show(int seconds, String msg) {
+        show(seconds, LAYOUT.length, msg);
+    }
+
+    /** Wie {@link #show(int, String)}, aber mit wählbarer Anzahl Terminal-Fenster (1..LAYOUT.length).
+     *  Die Anzahl greift nur, wenn das Overlay neu geöffnet wird – ein zweiter Klick stapelt nichts. */
+    public synchronized void show(int seconds, int count, String msg) {
+        final int n = Math.max(1, Math.min(LAYOUT.length, count));
         final String m = (msg == null || msg.isBlank()) ? null
                 : msg.strip().substring(0, Math.min(msg.strip().length(), 280));
         Runnable r = () -> {
-            if (screens.isEmpty()) open();
+            if (screens.isEmpty()) open(n);
             if (m != null) {
                 msgs.add(new Msg(m, System.nanoTime()));
                 while (msgs.size() > MAX_MESSAGES) msgs.remove(0);
@@ -159,7 +167,7 @@ public class HackOverlay {
         else SwingUtilities.invokeLater(r);
     }
 
-    private void open() {
+    private void open(int count) {
         var ge = GraphicsEnvironment.getLocalGraphicsEnvironment();
         GraphicsDevice primaryDev = ge.getDefaultScreenDevice();
         boolean consolas = Arrays.asList(ge.getAvailableFontFamilyNames()).contains("Consolas");
@@ -186,8 +194,10 @@ public class HackOverlay {
                     new Font(mono, Font.BOLD, Math.max(11, sh / 80)),
                     new Font(mono, Font.BOLD, Math.max(9, sh / 110)));
 
-            // Terminals auf diesem Monitor verteilen (lokale Koordinaten), leicht zufällig verschoben
-            for (double[] l : LAYOUT) {
+            // Terminals auf diesem Monitor verteilen (lokale Koordinaten), leicht zufällig verschoben.
+            // Nur die gewählte Anzahl 'count' Fenster – die LAYOUT-Größen bleiben unverändert.
+            for (int li = 0; li < count; li++) {
+                double[] l = LAYOUT[li];
                 double jx = (rnd.nextDouble() - 0.5) * 0.03, jy = (rnd.nextDouble() - 0.5) * 0.03;
                 Rectangle r = new Rectangle(
                         (int) (b.width * Math.max(0.005, l[0] + jx)), (int) (b.height * Math.max(0.005, l[1] + jy)),

@@ -190,8 +190,9 @@ public class ControlController {
 
     /** Streich: Cyberpunk-Fake-Hack über alle Monitore (Standard 15 s, max. 120 s). */
     @PostMapping("/fake-hack")
-    public void fakeHack(@RequestParam(defaultValue = "15") int seconds) {
-        hack.show(seconds, null);
+    public void fakeHack(@RequestParam(defaultValue = "15") int seconds,
+                         @RequestParam(defaultValue = "1") int count) {
+        hack.show(seconds, count, null);
     }
 
     /** Zeigt eine Nachricht groß im Hack-Overlay am Server-PC (text = Nachricht, seconds = Anzeigedauer). */
