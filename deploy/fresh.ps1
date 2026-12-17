@@ -244,7 +244,7 @@ while ($true) {
             $op = Get-PortPid $Port
             if ($op) { Log "aus -> fremden Server auf Port $Port beenden"; try { taskkill /PID $op /T /F 2>$null | Out-Null } catch {} }
         }
-        Start-Sleep 5
+        Start-Sleep 15
         continue
     }
 
@@ -256,7 +256,7 @@ while ($true) {
             Start-Sleep 3
         }
     }
-    Start-Sleep 5
+    Start-Sleep 15
 }
 '@
 $agent = $agent.Replace('__REPO__',$Repo).Replace('__WORKERURL__',$WorkerUrl).Replace('__INSTALLSECRET__',$InstallSecret).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)
