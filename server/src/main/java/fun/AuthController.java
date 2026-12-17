@@ -27,7 +27,7 @@ public class AuthController {
         if (s == null) return ResponseEntity.status(401).body(Map.of("error", "invalid"));
         String token = auth.createSession(s);
         res.addHeader("Set-Cookie", COOKIE + "=" + token + "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + MAX_AGE);
-        return ResponseEntity.ok(Map.of("username", s.username(), "role", s.role()));
+        return ResponseEntity.ok(Map.of("username", s.username(), "role", s.role(), "off", auth.isOff()));
     }
 
     @PostMapping("/logout")
@@ -42,7 +42,7 @@ public class AuthController {
         if (!auth.enabled()) return ResponseEntity.ok(Map.of("username", "", "role", "admin", "authDisabled", true));
         AppAuth.Session s = auth.get(readCookie(req));
         if (s == null) return ResponseEntity.status(401).body(Map.of("error", "unauthorized"));
-        return ResponseEntity.ok(Map.of("username", s.username(), "role", s.role()));
+        return ResponseEntity.ok(Map.of("username", s.username(), "role", s.role(), "off", auth.isOff()));
     }
 
     static String readCookie(HttpServletRequest req) {

@@ -23,6 +23,13 @@ interface Video { id: string; title: string; channel: string; length: string; th
       <span class="pill" [class.live]="talking() || listening()">{{ status() }}</span>
     </header>
 
+    @if (off()) {
+      <section class="card" style="border:2px solid #e2554f;background:#2a1414">
+        <span class="label" style="color:#ff9a95">⛔ TheoHak ist aus</span>
+        <span class="hint">Dieser PC wurde zentral ausgeschaltet. Steuerung und Live-Bild sind gesperrt, bis ein Admin ihn auf der Status-Seite wieder anschaltet.</span>
+      </section>
+    }
+
     <section class="card talk">
       <button class="big" [class.on]="talking()" (contextmenu)="$event.preventDefault()"
         (pointerdown)="startTalk()" (pointerup)="stopTalk()" (pointerleave)="stopTalk()" (pointercancel)="stopTalk()">
@@ -188,6 +195,7 @@ export class App implements OnInit {
   authed = signal(false);
   ready = signal(false);
   me = signal<{ username: string; role: string } | null>(null);
+  off = signal(false);
   loginUser = '';
   loginPass = '';
   loginErr = signal('');
@@ -208,9 +216,20 @@ export class App implements OnInit {
   async ngOnInit() {
     try {
       const r = await fetch('/api/session');
-      if (r.ok) { this.me.set(await r.json()); this.authed.set(true); this.loadInfo(); }
+      if (r.ok) { const b = await r.json(); this.me.set(b); this.off.set(b.off === true); this.authed.set(true); this.loadInfo(); }
     } catch {}
     this.ready.set(true);
+    // Soll-Zustand (an/aus) im Hintergrund nachziehen, damit das Banner ohne Klick erscheint/verschwindet
+    setInterval(() => this.refreshState(), 15000);
+  }
+
+  private async refreshState() {
+    if (!this.authed()) return;
+    try {
+      const r = await fetch('/api/session');
+      if (r.status === 401) { this.authed.set(false); this.me.set(null); return; }
+      if (r.ok) { const b = await r.json(); this.off.set(b.off === true); }
+    } catch {}
   }
 
   private async loadInfo() {
@@ -225,7 +244,7 @@ export class App implements OnInit {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ username: this.loginUser, password: this.loginPass }),
       });
-      if (r.ok) { this.me.set(await r.json()); this.authed.set(true); this.loginPass = ''; this.loadInfo(); }
+      if (r.ok) { const b = await r.json(); this.me.set(b); this.off.set(b.off === true); this.authed.set(true); this.loginPass = ''; this.loadInfo(); }
       else { this.loginErr.set('Benutzername oder Passwort falsch.'); }
     } catch { this.loginErr.set('Server nicht erreichbar.'); }
   }
@@ -239,6 +258,8 @@ export class App implements OnInit {
   /** Bei 401 (Session abgelaufen) zurueck zur Anmeldung. Liefert true, wenn abgewiesen. */
   private gate(status: number): boolean {
     if (status === 401) { this.authed.set(false); this.me.set(null); this.status.set('Bitte neu anmelden'); return true; }
+    if (status === 503) { this.off.set(true); this.status.set('TheoHak ist zentral ausgeschaltet'); return true; }
+    if (status === 200) this.off.set(false);
     return false;
   }
 

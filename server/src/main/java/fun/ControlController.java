@@ -121,6 +121,7 @@ public class ControlController {
             param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
             param.setCompressionQuality(0.5f);
             while (true) {
+                if (appAuth.isOff()) break; // zentral stillgelegt -> Stream beenden
                 Rectangle all = new Rectangle();
                 for (GraphicsDevice d : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
                     all = all.union(d.getDefaultConfiguration().getBounds());
