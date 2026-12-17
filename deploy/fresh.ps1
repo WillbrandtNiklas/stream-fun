@@ -194,39 +194,69 @@ function Test-Port($p) {
     try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', [int]$p); $ok = $c.Connected; $c.Close(); return $ok } catch { return $false }
 }
 
+function Get-PortPid($p) {
+    try { Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue |
+          Select-Object -ExpandProperty OwningProcess -Unique | Select-Object -First 1 } catch { $null }
+}
+
+# Soll-Zustand (an/aus) dieses PCs beim Worker abfragen. Bei Fehler/kein-Worker -> 'on'
+# (fail-open: eine Worker-Stoerung soll nicht alle PCs abschalten).
+function Get-State {
+    if (-not $WorkerUrl -or -not $InstallSecret) { return 'on' }
+    try {
+        $u = $WorkerUrl.TrimEnd('/') + '/api/state?name=' + [Uri]::EscapeDataString($env:COMPUTERNAME)
+        $r = Invoke-RestMethod $u -Headers @{ 'x-install-secret' = $InstallSecret } -TimeoutSec 15
+        if ($r.state -eq 'off') { return 'off' }
+        return 'on'
+    } catch { return 'on' }
+}
+
 Log "Watchdog gestartet (Port $Port)"
-$env:SERVER_PORT = "$Port"
+$env:SERVER_PORT    = "$Port"
+$env:THEOHAK_WORKER = $WorkerUrl       # fuer die zentrale Anmeldung der App beim Worker
+$env:THEOHAK_SECRET = $InstallSecret
+$tunnel = $null
+$java = $null
+$lastUpdate = (Get-Date).AddDays(-1)
+$lastState = ''
 while ($true) {
-    Update-App
-    if (-not (Test-Path $Exe)) { Log "App noch nicht vorhanden, warte 20s"; Start-Sleep 20; continue }
+    # App-Update gedrosselt (nicht bei jedem Poll ein Netz-Call)
+    if (((Get-Date) - $lastUpdate).TotalSeconds -ge 60) { Update-App; $lastUpdate = Get-Date }
 
-    # Nur starten, wenn der Port NICHT schon bedient wird (verhindert JVM-Sturm + "Failed to launch JVM")
-    $java = $null
-    if (Test-Port $Port) {
-        Log "Port $Port bereits bedient - nutze vorhandenen Server"
-    } else {
-        $java = Start-Process -FilePath $Exe -WorkingDirectory $Dir -ArgumentList "--server.port=$Port" -PassThru
-        Log "Server gestartet (PID $($java.Id), Port $Port)"
-        Start-Sleep 3
-    }
-
+    # Tunnel IMMER am Leben halten -> der PC bleibt sichtbar/erreichbar und remote schaltbar,
+    # auch wenn TheoHak gerade 'aus' ist.
     Ensure-Cloudflared
-    $tunnel = $null
-    if (Test-Path $Cf) { $tunnel = Start-Tunnel }
-
-    while ($true) {
-        Start-Sleep 3
-        if ($java -and $java.HasExited) { break }                 # eigener Server weg
-        if (-not $java -and -not (Test-Port $Port)) { break }      # adoptierter Server weg
-        if (-not (Test-Path $Cf)) { Ensure-Cloudflared }
-        if (-not $tunnel -and (Test-Path $Cf)) { $tunnel = Start-Tunnel }
-        elseif ($tunnel -and $tunnel.HasExited) { Log "Tunnel weg -> neu"; $tunnel = Start-Tunnel }
+    if (Test-Path $Cf) {
+        if (-not $tunnel) { $tunnel = Start-Tunnel }
+        elseif ($tunnel.HasExited) { Log "Tunnel weg -> neu"; $tunnel = Start-Tunnel }
     }
-    Log "Server/Port weg -> Neustart in 2s"
-    # eigenen Server-Prozessbaum sicher beenden (sonst haelt ein Orphan den Port und blockiert den Neustart)
-    try { if ($java) { taskkill /PID $java.Id /T /F 2>$null | Out-Null } } catch {}
-    try { if ($tunnel) { Stop-Process -Id $tunnel.Id -Force } } catch {}
-    Start-Sleep 2
+
+    $state = Get-State
+    if ($state -ne $lastState) { Log "Soll-Zustand: $state"; $lastState = $state }
+
+    if ($state -eq 'off') {
+        # Server beenden (= 'Dienst beendet'); Watchdog + Tunnel laufen weiter und pollen -> remote wieder anschaltbar.
+        if ($java -and -not $java.HasExited) {
+            Log "aus -> Server beenden"
+            try { taskkill /PID $java.Id /T /F 2>$null | Out-Null } catch {}
+            $java = $null
+        } elseif (Test-Port $Port) {
+            $op = Get-PortPid $Port
+            if ($op) { Log "aus -> fremden Server auf Port $Port beenden"; try { taskkill /PID $op /T /F 2>$null | Out-Null } catch {} }
+        }
+        Start-Sleep 5
+        continue
+    }
+
+    # Soll-Zustand 'on': Server sicherstellen (nur wenn Port frei -> kein JVM-Sturm)
+    if (Test-Path $Exe) {
+        if ((-not $java -or $java.HasExited) -and -not (Test-Port $Port)) {
+            $java = Start-Process -FilePath $Exe -WorkingDirectory $Dir -ArgumentList "--server.port=$Port" -PassThru
+            Log "Server gestartet (PID $($java.Id), Port $Port)"
+            Start-Sleep 3
+        }
+    }
+    Start-Sleep 5
 }
 '@
 $agent = $agent.Replace('__REPO__',$Repo).Replace('__WORKERURL__',$WorkerUrl).Replace('__INSTALLSECRET__',$InstallSecret).Replace('__PORT__',"$Port").Replace('__ASSET__',$Asset).Replace('__NAME__',$Name)

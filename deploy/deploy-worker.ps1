@@ -1,6 +1,9 @@
 # Deployt den TheoHak Status-Worker ueber die Cloudflare-API (kein wrangler/node noetig).
-# Legt Bindings + Secrets an und haengt die Custom Domain status.sheesheo.de an.
-# Aufruf:  powershell -ExecutionPolicy Bypass -File deploy-worker.ps1 -ApiToken '<CF-API-TOKEN>'
+# Legt Bindings + Secrets + KV-Namespace an und haengt die Custom Domain status.sheesheo.de an.
+# Aufruf:  powershell -ExecutionPolicy Bypass -File deploy-worker.ps1 -ApiToken '<CF-API-TOKEN>' `
+#            -InstallSecret '<INSTALL-SECRET>' -AdminPassword '<ERSTES-ADMIN-PASSWORT>'
+# -InstallSecret IMMER mitgeben, sonst wird ein NEUES erzeugt und alle Installationen brechen.
+# -AdminPassword legt (einmalig) das erste Admin-Konto 'admin' an; ohne Admin ist kein Login moeglich.
 # Gibt am Ende das INSTALL_SECRET aus (fuer die PC-Installer).
 param(
     [Parameter(Mandatory = $true)] [string]$ApiToken,
@@ -10,6 +13,8 @@ param(
     [string]$StatusHost = 'status.sheesheo.de',
     [string]$Port = '8099',
     [string]$InstallSecret = '',
+    [string]$AdminUser = 'admin',
+    [string]$AdminPassword = '',
     [string]$WorkerFile = (Join-Path $PSScriptRoot '..\status\worker.js')
 )
 $ErrorActionPreference = 'Stop'
@@ -29,6 +34,23 @@ $zoneId = $z.result[0].id
 if (-not $zoneId) { throw "Zone '$ZoneName' nicht gefunden (hat der Token Zugriff darauf?)" }
 Write-Host "Zone-ID: $zoneId"
 
+# 2b) KV-Namespace (Benutzer/Sessions/Soll-Zustand) sicherstellen -> Binding-Name 'DB'.
+#     Braucht am Token zusaetzlich die Permission Account:Workers KV Storage:Edit.
+$kvTitle = 'theohak-db'
+$kvId = $null
+try {
+    $kl = Invoke-RestMethod "$base/accounts/$Account/storage/kv/namespaces?per_page=100" -Headers $H
+    $ns = $kl.result | Where-Object { $_.title -eq $kvTitle } | Select-Object -First 1
+    if ($ns) { $kvId = $ns.id }
+} catch {}
+if (-not $kvId) {
+    $kc = Invoke-RestMethod "$base/accounts/$Account/storage/kv/namespaces" -Method Post -Headers $H `
+            -ContentType 'application/json' -Body (@{ title = $kvTitle } | ConvertTo-Json)
+    $kvId = $kc.result.id
+}
+if (-not $kvId) { throw "KV-Namespace '$kvTitle' konnte nicht angelegt/gefunden werden (Token-Permission Workers KV Storage:Edit?)" }
+Write-Host "KV-Namespace: $kvId"
+
 # 3) Install-Secret erzeugen, falls nicht vorgegeben
 if (-not $InstallSecret) {
     $InstallSecret = -join ((48..57) + (97..122) | Get-Random -Count 40 | ForEach-Object { [char]$_ })
@@ -42,6 +64,7 @@ $bindings = @(
     @{ type = 'plain_text';  name = 'PORT';          text = $Port }
     @{ type = 'secret_text'; name = 'CF_API_TOKEN';  text = $ApiToken }
     @{ type = 'secret_text'; name = 'INSTALL_SECRET'; text = $InstallSecret }
+    @{ type = 'kv_namespace'; name = 'DB';           namespace_id = $kvId }
 )
 $meta = @{ main_module = 'worker.js'; compatibility_date = '2024-11-01'; bindings = $bindings } | ConvertTo-Json -Depth 6
 $metaFile = Join-Path $env:TEMP 'theohak-wk-meta.json'
@@ -69,6 +92,25 @@ try {
     Write-Host "Custom Domain gesetzt: https://$StatusHost"
 } catch {
     Write-Host "Custom-Domain-Hinweis: $($_.Exception.Message)"
+}
+
+# 7) Erstes Admin-Konto anlegen (nur wenn -AdminPassword angegeben). Nutzt den Seed-Endpunkt
+#    des Workers (mit INSTALL_SECRET). Mit Retry, falls die Domain noch nicht aktiv ist.
+if ($AdminPassword) {
+    $seedBody = @{ username = $AdminUser; password = $AdminPassword; role = 'admin' } | ConvertTo-Json
+    $seeded = $false
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            $sr = Invoke-RestMethod "https://$StatusHost/api/seed" -Method Post `
+                    -Headers @{ 'x-install-secret' = $InstallSecret } -ContentType 'application/json' `
+                    -Body $seedBody -TimeoutSec 20
+            if ($sr.ok) { $seeded = $true; break }
+        } catch { Start-Sleep 3 }
+    }
+    if ($seeded) { Write-Host "Admin-Konto '$AdminUser' angelegt/aktualisiert." }
+    else { Write-Host "WARN: Admin-Konto nicht geseedet (Domain evtl. noch nicht aktiv). Spaeter erneut mit -AdminPassword '...'" }
+} else {
+    Write-Host "Hinweis: Kein -AdminPassword -> kein Admin-Konto angelegt. Ohne Admin ist KEIN Login moeglich."
 }
 
 Write-Host ''

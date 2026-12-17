@@ -3,23 +3,38 @@
 //  - POST /register {name, secret}  -> legt (idempotent) einen Named Tunnel "hak-<name>" an,
 //    konfiguriert ihn (Hostname <name>.<ZONE> -> http://localhost:<PORT>), legt den DNS-Eintrag an
 //    und gibt {token, url} zurueck. Der PC startet cloudflared mit diesem Token.
-//  - GET  /api/list                 -> JSON aller Tunnel (hak-*) inkl. Online-Status (aus Cloudflare).
-//  - GET  /                         -> schoene Uebersichtsseite, pollt /api/list live.
+//  - GET  /api/state?name=<name>    -> {name, state} (fuer den Watchdog; braucht INSTALL_SECRET
+//    als Header x-install-secret oder Query secret). state ist "on" (Standard) oder "off".
+//  - POST /api/auth {username,password} + Header x-install-secret
+//                                    -> {ok, role} serverseitige Pruefung fuer die PC-Panels.
+//  - Login/Session (Cookie theohak_session): POST /api/login, POST /api/logout, GET /api/me.
+//  - GET  /api/list                 -> JSON aller Tunnel (hak-*) inkl. Online-Status + an/aus
+//    (nur mit gueltiger Session).
+//  - POST /api/state (Admin-Session) -> setzt an/aus eines PCs.
+//  - Benutzerverwaltung (Admin): GET/POST /api/users, POST /api/users/delete.
+//  - POST /api/seed (INSTALL_SECRET) -> legt einen Benutzer an/ueberschreibt ihn (fuer das
+//    erste Admin-Konto beim Deploy bzw. zum Zuruecksetzen).
+//  - GET  /                         -> Status-Seite (Login-Maske, danach Live-Uebersicht +
+//    Admin-Schalter + Benutzerverwaltung).
 //
 // Online-Status kommt direkt aus dem Tunnel-Status von Cloudflare (keine Heartbeats noetig).
+// an/aus ist der im KV gespeicherte Soll-Zustand, den der Watchdog jedes PCs abfragt.
 //
-// Bindings/Secrets (per Deploy gesetzt):
+// Bindings/Secrets (per deploy-worker.ps1 gesetzt):
 //  CF_API_TOKEN (secret)  - Token mit Account:Cloudflare Tunnel:Edit und Zone:DNS:Edit
-//  INSTALL_SECRET (secret)- gemeinsames Geheimnis, das die Installer mitschicken
+//  INSTALL_SECRET (secret)- gemeinsames Geheimnis, das Installer/Watchdog mitschicken
 //  CF_ACCOUNT_ID, ZONE_ID, ZONE_NAME, PORT (plain text)
+//  DB (KV namespace)      - Benutzer (user:<name>), Sessions (session:<token>), Soll-Zustand (state:<name>)
 
 const API = 'https://api.cloudflare.com/client/v4';
+const TUNNEL_PREFIX = 'hak-';
+const SESSION_TTL = 60 * 60 * 24 * 7; // 7 Tage
+const PBKDF2_ITER = 100000;
 
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-  });
+function json(data, status = 200, extraHeaders) {
+  const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
+  if (extraHeaders) Object.assign(headers, extraHeaders);
+  return new Response(JSON.stringify(data), { status, headers });
 }
 
 function sanitizeName(raw) {
@@ -30,21 +45,24 @@ function sanitizeName(raw) {
   return n;
 }
 
+function sanitizeUser(raw) {
+  // Benutzername: Kleinbuchstaben, a-z0-9._-, max 32 Zeichen.
+  let n = String(raw || '').toLowerCase().trim();
+  n = n.replace(/[^a-z0-9._-]/g, '').slice(0, 32);
+  return n;
+}
+
+// ---------- Cloudflare-API ----------
 async function cf(env, method, path, body) {
   const res = await fetch(API + path, {
     method,
-    headers: {
-      authorization: 'Bearer ' + env.CF_API_TOKEN,
-      'content-type': 'application/json',
-    },
+    headers: { authorization: 'Bearer ' + env.CF_API_TOKEN, 'content-type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
   let data;
   try { data = await res.json(); } catch { data = {}; }
   return { ok: res.ok && data && data.success !== false, status: res.status, data };
 }
-
-const TUNNEL_PREFIX = 'hak-';
 
 async function findTunnel(env, tunnelName) {
   const r = await cf(env, 'GET',
@@ -135,8 +153,213 @@ async function listTunnels(env) {
       });
     }
   }
+  // Soll-Zustand (an/aus) je PC aus dem KV dazu.
+  for (const pc of out) {
+    pc.state = (await env.DB.get('state:' + pc.name)) === 'off' ? 'off' : 'on';
+  }
   out.sort((a, b) => (a.online === b.online ? a.name.localeCompare(b.name) : (a.online ? -1 : 1)));
   return out;
+}
+
+// ---------- Krypto / Passwoerter ----------
+function toHex(buf) {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+function fromHex(hex) {
+  const a = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < a.length; i++) a[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return a;
+}
+function safeEq(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+async function pbkdf2(password, saltBytes, iterations, len) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: saltBytes, iterations, hash: 'SHA-256' }, key, len * 8);
+  return new Uint8Array(bits);
+}
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const dk = await pbkdf2(String(password), salt, PBKDF2_ITER, 32);
+  return { salt: toHex(salt), hash: toHex(dk), iter: PBKDF2_ITER };
+}
+async function verifyPassword(password, rec) {
+  if (!rec || !rec.salt || !rec.hash) return false;
+  const dk = await pbkdf2(String(password), fromHex(rec.salt), rec.iter || PBKDF2_ITER, rec.hash.length / 2);
+  return safeEq(toHex(dk), rec.hash);
+}
+
+// ---------- Benutzer / Sessions ----------
+async function getUser(env, username) {
+  const raw = await env.DB.get('user:' + username);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+async function putUser(env, username, password, role) {
+  const h = await hashPassword(password);
+  const rec = { username, role: role === 'admin' ? 'admin' : 'user', salt: h.salt, hash: h.hash, iter: h.iter };
+  await env.DB.put('user:' + username, JSON.stringify(rec));
+  return rec;
+}
+async function listUsers(env) {
+  const out = [];
+  let cursor;
+  do {
+    const r = await env.DB.list({ prefix: 'user:', cursor });
+    for (const k of r.keys) {
+      const u = await getUser(env, k.name.slice('user:'.length));
+      if (u) out.push({ username: u.username, role: u.role });
+    }
+    cursor = r.list_complete ? null : r.cursor;
+  } while (cursor);
+  out.sort((a, b) => a.username.localeCompare(b.username));
+  return out;
+}
+function randomToken() {
+  return toHex(crypto.getRandomValues(new Uint8Array(32)));
+}
+async function createSession(env, user) {
+  const token = randomToken();
+  await env.DB.put('session:' + token, JSON.stringify({ username: user.username, role: user.role }),
+    { expirationTtl: SESSION_TTL });
+  return token;
+}
+function getCookie(request, name) {
+  const h = request.headers.get('cookie') || '';
+  for (const part of h.split(/;\s*/)) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i) === name) return part.slice(i + 1);
+  }
+  return null;
+}
+async function getSession(request, env) {
+  const token = getCookie(request, 'theohak_session');
+  if (!token) return null;
+  const raw = await env.DB.get('session:' + token);
+  if (!raw) return null;
+  try { const s = JSON.parse(raw); s.token = token; return s; } catch { return null; }
+}
+function sessionCookie(token) {
+  return `theohak_session=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL}`;
+}
+function clearCookie() {
+  return 'theohak_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0';
+}
+
+// ---------- Auth-Handler ----------
+function installSecretFromRequest(request, url) {
+  return request.headers.get('x-install-secret') || url.searchParams.get('secret') || '';
+}
+
+async function handleLogin(request, env) {
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const username = sanitizeUser(b.username);
+  const rec = await getUser(env, username);
+  if (!rec || !(await verifyPassword(b.password || '', rec))) {
+    return json({ error: 'invalid' }, 401);
+  }
+  const token = await createSession(env, rec);
+  return json({ ok: true, username: rec.username, role: rec.role }, 200, { 'set-cookie': sessionCookie(token) });
+}
+
+async function handleLogout(request, env) {
+  const token = getCookie(request, 'theohak_session');
+  if (token) await env.DB.delete('session:' + token);
+  return json({ ok: true }, 200, { 'set-cookie': clearCookie() });
+}
+
+async function handleMe(request, env) {
+  const s = await getSession(request, env);
+  if (!s) return json({ error: 'unauthorized' }, 401);
+  return json({ username: s.username, role: s.role });
+}
+
+// Serverseitige Pruefung fuer die PC-Panels (kein Cookie): braucht INSTALL_SECRET.
+async function handleAuth(request, env, url) {
+  if (!env.INSTALL_SECRET || !safeEq(installSecretFromRequest(request, url), env.INSTALL_SECRET)) {
+    return json({ error: 'unauthorized' }, 403);
+  }
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const username = sanitizeUser(b.username);
+  const rec = await getUser(env, username);
+  if (!rec || !(await verifyPassword(b.password || '', rec))) return json({ ok: false }, 401);
+  return json({ ok: true, username: rec.username, role: rec.role });
+}
+
+async function handleSeed(request, env, url) {
+  if (!env.INSTALL_SECRET || !safeEq(installSecretFromRequest(request, url), env.INSTALL_SECRET)) {
+    return json({ error: 'unauthorized' }, 403);
+  }
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const username = sanitizeUser(b.username);
+  if (!username || !b.password) return json({ error: 'username/password noetig' }, 400);
+  const rec = await putUser(env, username, String(b.password), b.role === 'user' ? 'user' : 'admin');
+  return json({ ok: true, username: rec.username, role: rec.role });
+}
+
+// ---------- State / Benutzer-Verwaltung ----------
+async function handleGetState(request, env, url) {
+  if (!env.INSTALL_SECRET || !safeEq(installSecretFromRequest(request, url), env.INSTALL_SECRET)) {
+    return json({ error: 'unauthorized' }, 403);
+  }
+  const name = sanitizeName(url.searchParams.get('name'));
+  if (!name) return json({ error: 'bad name' }, 400);
+  const state = (await env.DB.get('state:' + name)) === 'off' ? 'off' : 'on';
+  return json({ name, state });
+}
+
+async function handleSetState(request, env) {
+  const s = await getSession(request, env);
+  if (!s) return json({ error: 'unauthorized' }, 401);
+  if (s.role !== 'admin') return json({ error: 'forbidden' }, 403);
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const name = sanitizeName(b.name);
+  const state = b.state === 'off' ? 'off' : (b.state === 'on' ? 'on' : null);
+  if (!name || !state) return json({ error: 'bad request' }, 400);
+  await env.DB.put('state:' + name, state);
+  return json({ ok: true, name, state });
+}
+
+async function handleUsers(request, env) {
+  const s = await getSession(request, env);
+  if (!s) return json({ error: 'unauthorized' }, 401);
+  if (s.role !== 'admin') return json({ error: 'forbidden' }, 403);
+  if (request.method === 'GET') return json({ users: await listUsers(env) });
+  // POST: Benutzer anlegen/aendern
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const username = sanitizeUser(b.username);
+  if (!username) return json({ error: 'bad username' }, 400);
+  if (!b.password || String(b.password).length < 4) return json({ error: 'passwort zu kurz (min. 4)' }, 400);
+  const rec = await putUser(env, username, String(b.password), b.role === 'user' ? 'user' : 'admin');
+  return json({ ok: true, username: rec.username, role: rec.role });
+}
+
+async function handleUserDelete(request, env) {
+  const s = await getSession(request, env);
+  if (!s) return json({ error: 'unauthorized' }, 401);
+  if (s.role !== 'admin') return json({ error: 'forbidden' }, 403);
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const username = sanitizeUser(b.username);
+  if (!username) return json({ error: 'bad username' }, 400);
+  const target = await getUser(env, username);
+  if (!target) return json({ ok: true }); // schon weg
+  if (target.role === 'admin') {
+    // letzten Admin nicht loeschen (sonst sperrt man sich aus)
+    const admins = (await listUsers(env)).filter((u) => u.role === 'admin');
+    if (admins.length <= 1) return json({ error: 'letzter Admin kann nicht geloescht werden' }, 400);
+  }
+  await env.DB.delete('user:' + username);
+  return json({ ok: true });
 }
 
 const PAGE = `<!DOCTYPE html>
@@ -169,6 +392,9 @@ const PAGE = `<!DOCTYPE html>
            padding:3px 9px; border-radius:999px; }
   .badge.on { color:#06110b; background:#38d27f; box-shadow:none; }
   .badge.off { color:#c3ccdb; background:rgba(255,255,255,.08); }
+  .pw { font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.5px; padding:3px 9px; border-radius:999px; }
+  .pw.an { color:#06110b; background:#ffcf5c; }
+  .pw.aus { color:#ffb4b4; background:rgba(255,80,80,.14); }
   a.open { color:#7ab6ff; text-decoration:none; font-size:14px; word-break:break-all; }
   a.open:hover { text-decoration:underline; }
   .meta { color:#6b7688; font-size:12px; }
@@ -176,35 +402,108 @@ const PAGE = `<!DOCTYPE html>
   footer { margin-top:30px; color:#55607a; font-size:12px; text-align:center; }
   .pulse { animation: pulse 2s infinite; }
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.55} }
+  button { font: inherit; cursor:pointer; border:none; border-radius:9px; padding:8px 14px; font-weight:600;
+           background:#2a3658; color:#e7ecf5; transition: background .15s, opacity .15s; }
+  button:hover { background:#34426b; }
+  button:disabled { opacity:.5; cursor:default; }
+  button.pow { width:100%; }
+  button.pow.toOff { background:rgba(255,80,80,.16); color:#ffb4b4; }
+  button.pow.toOff:hover { background:rgba(255,80,80,.26); }
+  button.pow.toOn { background:#38d27f; color:#06110b; }
+  button.pow.toOn:hover { background:#53e091; }
+  button.ghost { background:transparent; border:1px solid rgba(255,255,255,.14); }
+  button.ghost:hover { background:rgba(255,255,255,.06); }
+  input { font: inherit; background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.12); color:#e7ecf5;
+          border-radius:9px; padding:10px 12px; width:100%; }
+  input:focus { outline:none; border-color:#7ab6ff; }
+  .login { max-width:340px; margin:14vh auto 0; display:flex; flex-direction:column; gap:12px;
+           background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); border-radius:16px; padding:28px; }
+  .login h1 { font-size:22px; text-align:center; }
+  .err { color:#ffb4b4; font-size:13px; min-height:18px; text-align:center; }
+  select { font: inherit; background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.12); color:#e7ecf5;
+           border-radius:9px; padding:10px 12px; }
+  .panel { margin-top:34px; background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.08);
+           border-radius:14px; padding:18px 20px; }
+  .panel h2 { font-size:16px; margin:0 0 14px; }
+  .ulist { display:flex; flex-direction:column; gap:8px; margin-bottom:16px; }
+  .urow { display:flex; align-items:center; gap:10px; font-size:14px; }
+  .urole { font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.5px; padding:2px 8px;
+           border-radius:999px; background:rgba(255,255,255,.08); color:#c3ccdb; }
+  .urole.admin { background:#ffcf5c; color:#06110b; }
+  .uadd { display:grid; grid-template-columns: 1fr 1fr auto auto; gap:8px; align-items:center; }
+  @media (max-width:560px){ .uadd { grid-template-columns: 1fr 1fr; } }
+  .who { font-size:13px; color:#8b97ad; }
+  .who b { color:#e7ecf5; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>Stream-PCs</h1>
-      <div class="sub">Live-Status aller Rechner</div>
-    </div>
-    <div class="count" id="count">lade…</div>
-  </header>
-  <div id="list" class="grid"></div>
-  <div id="empty" class="empty" style="display:none">Noch keine PCs registriert.</div>
-  <footer>aktualisiert sich automatisch · <span id="ts"></span></footer>
-</div>
+<div class="wrap" id="root"><div class="empty">lade…</div></div>
 <script>
-function ago(iso) {
-  if (!iso) return '';
-  const s = Math.max(0, (Date.now() - new Date(iso).getTime())/1000);
-  if (s < 90) return 'gerade eben';
-  if (s < 3600) return Math.floor(s/60) + ' Min';
-  if (s < 86400) return Math.floor(s/3600) + ' Std';
-  return Math.floor(s/86400) + ' Tagen';
-}
-async function load() {
+let ME = null;
+
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function ago(iso){ if(!iso) return ''; const s=Math.max(0,(Date.now()-new Date(iso).getTime())/1000);
+  if(s<90) return 'gerade eben'; if(s<3600) return Math.floor(s/60)+' Min'; if(s<86400) return Math.floor(s/3600)+' Std'; return Math.floor(s/86400)+' Tagen'; }
+
+async function api(path, opts){ return fetch(path, Object.assign({cache:'no-store', headers:{'content-type':'application/json'}}, opts)); }
+
+async function boot(){
   try {
-    const r = await fetch('/api/list', {cache:'no-store'});
+    const r = await api('/api/me');
+    if (r.ok) { ME = await r.json(); renderApp(); }
+    else { ME = null; renderLogin(); }
+  } catch(e){ renderLogin('Verbindungsfehler'); }
+}
+
+function renderLogin(err){
+  document.getElementById('root').innerHTML =
+    '<form class="login" id="lf">' +
+      '<h1>TheoHak</h1>' +
+      '<input id="u" placeholder="Benutzername" autocomplete="username" autofocus>' +
+      '<input id="p" type="password" placeholder="Passwort" autocomplete="current-password">' +
+      '<button type="submit">Anmelden</button>' +
+      '<div class="err" id="le">' + (err?esc(err):'') + '</div>' +
+    '</form>';
+  document.getElementById('lf').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const le = document.getElementById('le'); le.textContent = '';
+    const r = await api('/api/login', { method:'POST', body: JSON.stringify({
+      username: document.getElementById('u').value, password: document.getElementById('p').value }) });
+    if (r.ok) { ME = await r.json(); renderApp(); }
+    else { le.textContent = 'Benutzername oder Passwort falsch.'; }
+  });
+}
+
+function renderApp(){
+  const admin = ME && ME.role === 'admin';
+  document.getElementById('root').innerHTML =
+    '<header>' +
+      '<div><h1>Stream-PCs</h1><div class="sub">Live-Status aller Rechner</div></div>' +
+      '<div style="text-align:right">' +
+        '<div class="who">angemeldet als <b>' + esc(ME.username) + '</b>' + (admin?' · Admin':'') + '</div>' +
+        '<button class="ghost" id="logout" style="margin-top:6px">Abmelden</button>' +
+      '</div>' +
+    '</header>' +
+    '<div class="count" id="count">lade…</div>' +
+    '<div id="list" class="grid"></div>' +
+    '<div id="empty" class="empty" style="display:none">Noch keine PCs registriert.</div>' +
+    (admin ? '<div class="panel" id="users"></div>' : '') +
+    '<footer>aktualisiert sich automatisch · <span id="ts"></span></footer>';
+  document.getElementById('logout').addEventListener('click', async () => {
+    await api('/api/logout', { method:'POST' }); ME = null; renderLogin();
+  });
+  loadList();
+  if (admin) loadUsers();
+  clearInterval(window.__t); window.__t = setInterval(() => { loadList(); }, 10000);
+}
+
+async function loadList(){
+  const admin = ME && ME.role === 'admin';
+  try {
+    const r = await api('/api/list');
+    if (r.status === 401) { ME = null; clearInterval(window.__t); return renderLogin(); }
     const pcs = await r.json();
-    const list = document.getElementById('list');
+    const list = document.getElementById('list'); if (!list) return;
     const empty = document.getElementById('empty');
     const online = pcs.filter(p => p.online).length;
     document.getElementById('count').innerHTML = '<b>' + online + '</b> von ' + pcs.length + ' online';
@@ -212,25 +511,69 @@ async function load() {
     if (!pcs.length) { list.innerHTML=''; empty.style.display='block'; return; }
     empty.style.display='none';
     list.innerHTML = pcs.map(p => {
-      const on = p.online;
+      const on = p.online, aus = p.state === 'off';
       return '<div class="card">' +
         '<div class="row">' +
           '<span class="dot ' + (on?'on pulse':'off') + '"></span>' +
-          '<span class="name">' + escapeHtml(p.name) + '</span>' +
+          '<span class="name">' + esc(p.name) + '</span>' +
           '<span class="badge ' + (on?'on':'off') + '">' + (on?'online':'offline') + '</span>' +
+        '</div>' +
+        '<div class="row">' +
+          '<span class="pw ' + (aus?'aus':'an') + '">TheoHak ' + (aus?'aus':'an') + '</span>' +
         '</div>' +
         (on ? '<a class="open" href="' + p.url + '" target="_blank" rel="noopener">' + p.url.replace('https://','') + ' ↗</a>'
             : '<span class="meta">' + p.url.replace('https://','') + '</span>') +
         '<span class="meta">' + (on ? 'aktiv' : (p.conns_active_at ? 'zuletzt vor ' + ago(p.conns_active_at) : 'noch nie verbunden')) + '</span>' +
+        (admin ? '<button class="pow ' + (aus?'toOn':'toOff') + '" data-n="' + esc(p.name) + '" data-s="' + (aus?'on':'off') + '">' +
+                   (aus?'▶ Anschalten':'⏹ Ausschalten') + '</button>' : '') +
       '</div>';
     }).join('');
-  } catch (e) {
-    document.getElementById('count').textContent = 'Fehler beim Laden';
+    if (admin) list.querySelectorAll('button.pow').forEach(btn => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      await api('/api/state', { method:'POST', body: JSON.stringify({ name: btn.dataset.n, state: btn.dataset.s }) });
+      loadList();
+    }));
+  } catch(e) {
+    const c = document.getElementById('count'); if (c) c.textContent = 'Fehler beim Laden';
   }
 }
-function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-load();
-setInterval(load, 10000);
+
+async function loadUsers(){
+  const box = document.getElementById('users'); if (!box) return;
+  let users = [];
+  try { const r = await api('/api/users'); if (r.ok) users = (await r.json()).users || []; } catch(e){}
+  box.innerHTML =
+    '<h2>Benutzer</h2>' +
+    '<div class="ulist">' + users.map(u =>
+      '<div class="urow">' +
+        '<span class="urole ' + (u.role==='admin'?'admin':'') + '">' + esc(u.role) + '</span>' +
+        '<span>' + esc(u.username) + '</span>' +
+        '<button class="ghost" data-del="' + esc(u.username) + '" style="margin-left:auto;padding:4px 10px">Löschen</button>' +
+      '</div>').join('') + '</div>' +
+    '<form class="uadd" id="uf">' +
+      '<input id="nu" placeholder="Benutzername" autocomplete="off">' +
+      '<input id="np" type="password" placeholder="Passwort" autocomplete="new-password">' +
+      '<select id="nr"><option value="user">user</option><option value="admin">admin</option></select>' +
+      '<button type="submit">Anlegen</button>' +
+    '</form>' +
+    '<div class="err" id="ue"></div>';
+  box.querySelectorAll('button[data-del]').forEach(btn => btn.addEventListener('click', async () => {
+    if (!confirm('Benutzer "' + btn.dataset.del + '" löschen?')) return;
+    const r = await api('/api/users/delete', { method:'POST', body: JSON.stringify({ username: btn.dataset.del }) });
+    if (!r.ok) { const e = await r.json().catch(()=>({})); document.getElementById('ue').textContent = e.error || 'Fehler'; }
+    loadUsers();
+  }));
+  document.getElementById('uf').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ue = document.getElementById('ue'); ue.textContent = '';
+    const r = await api('/api/users', { method:'POST', body: JSON.stringify({
+      username: document.getElementById('nu').value, password: document.getElementById('np').value,
+      role: document.getElementById('nr').value }) });
+    if (r.ok) { loadUsers(); } else { const er = await r.json().catch(()=>({})); ue.textContent = er.error || 'Fehler'; }
+  });
+}
+
+boot();
 </script>
 </body>
 </html>`;
@@ -238,15 +581,30 @@ setInterval(load, 10000);
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const p = url.pathname;
+    const m = request.method;
     try {
-      if (request.method === 'POST' && url.pathname === '/register') return await handleRegister(request, env);
-      if (url.pathname === '/api/list') return json(await listTunnels(env));
-      if (url.pathname === '/' || url.pathname === '/index.html') {
+      if (m === 'POST' && p === '/register') return await handleRegister(request, env);
+      if (m === 'GET'  && p === '/api/state') return await handleGetState(request, env, url);
+      if (m === 'POST' && p === '/api/state') return await handleSetState(request, env);
+      if (m === 'POST' && p === '/api/auth') return await handleAuth(request, env, url);
+      if (m === 'POST' && p === '/api/seed') return await handleSeed(request, env, url);
+      if (m === 'POST' && p === '/api/login') return await handleLogin(request, env);
+      if (m === 'POST' && p === '/api/logout') return await handleLogout(request, env);
+      if (m === 'GET'  && p === '/api/me') return await handleMe(request, env);
+      if (m === 'GET'  && p === '/api/list') {
+        const s = await getSession(request, env);
+        if (!s) return json({ error: 'unauthorized' }, 401);
+        return json(await listTunnels(env));
+      }
+      if ((m === 'GET' || m === 'POST') && p === '/api/users') return await handleUsers(request, env);
+      if (m === 'POST' && p === '/api/users/delete') return await handleUserDelete(request, env);
+      if (p === '/' || p === '/index.html') {
         return new Response(PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
       }
       return new Response('not found', { status: 404 });
     } catch (e) {
-      return json({ error: 'worker error', detail: String(e && e.message || e) }, 500);
+      return json({ error: 'worker error', detail: String((e && e.message) || e) }, 500);
     }
   },
 };
