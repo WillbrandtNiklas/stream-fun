@@ -5,6 +5,19 @@ interface Video { id: string; title: string; channel: string; length: string; th
 @Component({
   selector: 'app-root',
   template: `
+    @if (!ready()) {
+      <div class="hint" style="padding:24px">lädt…</div>
+    } @else if (!authed()) {
+      <section class="card login">
+        <span class="label">Anmelden</span>
+        <div class="row"><input class="search" type="text" placeholder="Benutzername" autocomplete="username"
+          [value]="loginUser" (input)="loginUser = $any($event.target).value" (keydown.enter)="login()"></div>
+        <div class="row"><input class="search" type="password" placeholder="Passwort" autocomplete="current-password"
+          [value]="loginPass" (input)="loginPass = $any($event.target).value" (keydown.enter)="login()"></div>
+        <div class="row"><button class="primary" (click)="login()">Anmelden</button></div>
+        @if (loginErr()) { <span class="hint">{{ loginErr() }}</span> }
+      </section>
+    } @else {
     <header class="hd">
       <h1>Theo</h1>
       <span class="pill" [class.live]="talking() || listening()">{{ status() }}</span>
@@ -152,9 +165,12 @@ interface Video { id: string; title: string; channel: string; length: string; th
     }
     <footer>
       <span>Version: {{ version() }}</span>
+      @if (me()) { <span>· {{ me()!.username }}</span> }
       @if (link()) { <a [href]="link()" target="_blank" rel="noopener">aktueller Link</a> }
       <button class="ghost" (click)="update()">⬆️ Auf neueste Version aktualisieren</button>
+      <button class="ghost" (click)="logout()">🚪 Abmelden</button>
     </footer>
+    }
   `,
 })
 export class App implements OnInit {
@@ -169,6 +185,12 @@ export class App implements OnInit {
   status = signal('Bereit');
   version = signal('…');
   link = signal('');
+  authed = signal(false);
+  ready = signal(false);
+  me = signal<{ username: string; role: string } | null>(null);
+  loginUser = '';
+  loginPass = '';
+  loginErr = signal('');
   talking = signal(false);
   listening = signal(false);
   secs = 10;
@@ -184,8 +206,40 @@ export class App implements OnInit {
   private micTime = 0;
 
   async ngOnInit() {
+    try {
+      const r = await fetch('/api/session');
+      if (r.ok) { this.me.set(await r.json()); this.authed.set(true); this.loadInfo(); }
+    } catch {}
+    this.ready.set(true);
+  }
+
+  private async loadInfo() {
     try { this.version.set((await (await fetch('/api/version')).text()) || 'dev'); } catch {}
     try { this.link.set((await (await fetch('/api/link')).text()).trim()); } catch {}
+  }
+
+  async login() {
+    this.loginErr.set('');
+    try {
+      const r = await fetch('/api/login', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: this.loginUser, password: this.loginPass }),
+      });
+      if (r.ok) { this.me.set(await r.json()); this.authed.set(true); this.loginPass = ''; this.loadInfo(); }
+      else { this.loginErr.set('Benutzername oder Passwort falsch.'); }
+    } catch { this.loginErr.set('Server nicht erreichbar.'); }
+  }
+
+  async logout() {
+    try { await fetch('/api/logout', { method: 'POST' }); } catch {}
+    this.authed.set(false);
+    this.me.set(null);
+  }
+
+  /** Bei 401 (Session abgelaufen) zurueck zur Anmeldung. Liefert true, wenn abgewiesen. */
+  private gate(status: number): boolean {
+    if (status === 401) { this.authed.set(false); this.me.set(null); this.status.set('Bitte neu anmelden'); return true; }
+    return false;
   }
 
   async update() {
@@ -199,6 +253,7 @@ export class App implements OnInit {
     this.status.set('Suche…');
     try {
       const r = await fetch('/api/youtube/search?q=' + encodeURIComponent(q));
+      if (this.gate(r.status)) return;
       if (!r.ok) { this.status.set('Suche fehlgeschlagen (' + r.status + ')'); return; }
       const list = (await r.json()) as Video[];
       this.videos.set(list);
@@ -221,13 +276,14 @@ export class App implements OnInit {
   }
 
   async post(url: string, msg: string) {
-    try { const r = await fetch(url, { method: 'POST' }); this.status.set(r.ok ? msg : 'Fehler ' + r.status); }
+    try { const r = await fetch(url, { method: 'POST' }); if (this.gate(r.status)) return; this.status.set(r.ok ? msg : 'Fehler ' + r.status); }
     catch { this.status.set('Server nicht erreichbar'); }
   }
 
   async flies(url: string) {
     try {
       const r = await fetch(url, { method: 'POST' });
+      if (this.gate(r.status)) return;
       if (!r.ok) { this.status.set('Fehler ' + r.status); return; }
       const c = await r.json() as { flies: number; eggs: number; max: number };
       this.status.set(`🪰 ${c.flies} Fliegen · 🥚 ${c.eggs} Eier` + (c.flies + c.eggs >= c.max ? ' (Maximum)' : ''));
@@ -250,6 +306,7 @@ export class App implements OnInit {
   async screenshot() {
     try {
       const r = await fetch('/api/screenshot?' + Date.now());
+      if (this.gate(r.status)) return;
       const old = this.shot();
       if (old) URL.revokeObjectURL(old);
       this.shot.set(URL.createObjectURL(await r.blob()));

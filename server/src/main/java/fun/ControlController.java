@@ -55,7 +55,10 @@ public class ControlController {
     private volatile String curId;
     private volatile boolean curVideo;
 
-    public ControlController(FlyOverlay flies, FakeShutdown fakeShutdown, HackOverlay hack, BossFight boss, SansFight sans) throws AWTException {
+    private final AppAuth appAuth;
+
+    public ControlController(FlyOverlay flies, FakeShutdown fakeShutdown, HackOverlay hack, BossFight boss, SansFight sans, AppAuth appAuth) throws AWTException {
+        this.appAuth = appAuth;
         this.robot = new Robot();
         this.flies = flies;
         this.fakeShutdown = fakeShutdown;
@@ -367,7 +370,8 @@ public class ControlController {
         Path profile = profileBase.resolve(java.util.UUID.randomUUID().toString());
         Files.createDirectories(profile); // immer ein frisches, sauberes Profil
         String url = "http://localhost:" + port + "/api/player?id=" + curId
-                + "&video=" + (video ? 1 : 0) + "&mute=" + (mute ? 1 : 0);
+                + "&video=" + (video ? 1 : 0) + "&mute=" + (mute ? 1 : 0)
+                + "&k=" + appAuth.internalKey();
         List<String> cmd = new ArrayList<>(List.of(
                 exe,
                 "--user-data-dir=" + profile,
@@ -506,6 +510,7 @@ public class ControlController {
             <script>
               const q = new URLSearchParams(location.search);
               const id = q.get('id');
+              const k = q.get('k') || '';
               const mute = q.get('mute') === '1';
               const video = q.get('video') === '1';
               let hidden = false;
@@ -534,7 +539,7 @@ public class ControlController {
                       if (e.data === YT.PlayerState.PAUSED) e.target.playVideo(); // nicht pausierbar
                       if (e.data === YT.PlayerState.ENDED && !mute) {
                         // nur das Tonfenster meldet das Ende; der Server schließt dann alle Fenster
-                        fetch('/api/youtube/ended', { method: 'POST' }).finally(() => { try { window.close(); } catch (x) {} });
+                        fetch('/api/youtube/ended?k=' + encodeURIComponent(k), { method: 'POST' }).finally(() => { try { window.close(); } catch (x) {} });
                       }
                     }
                   }
