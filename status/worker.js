@@ -11,7 +11,10 @@
 //  - GET  /api/list                 -> JSON aller Tunnel (hak-*) inkl. Online-Status + an/aus
 //    (nur mit gueltiger Session).
 //  - POST /api/state (Admin-Session) -> setzt an/aus eines PCs.
-//  - Benutzerverwaltung (Admin): GET/POST /api/users, POST /api/users/delete.
+//  - Selbstregistrierung: POST /api/signup {username,password} -> legt ein Konto mit pending:true
+//    an; Login/Panel-Auth sind gesperrt, bis ein Admin es freigibt.
+//  - Benutzerverwaltung (Admin): GET/POST /api/users, POST /api/users/delete,
+//    POST /api/users/approve {username[,role]} -> gibt ein wartendes Konto frei.
 //  - POST /api/seed (INSTALL_SECRET) -> legt einen Benutzer an/ueberschreibt ihn (fuer das
 //    erste Admin-Konto beim Deploy bzw. zum Zuruecksetzen).
 //  - GET  /                         -> Status-Seite (Login-Maske, danach Live-Uebersicht +
@@ -199,9 +202,9 @@ async function getUser(env, username) {
   if (!raw) return null;
   try { return JSON.parse(raw); } catch { return null; }
 }
-async function putUser(env, username, password, role) {
+async function putUser(env, username, password, role, pending) {
   const h = await hashPassword(password);
-  const rec = { username, role: role === 'admin' ? 'admin' : 'user', salt: h.salt, hash: h.hash, iter: h.iter };
+  const rec = { username, role: role === 'admin' ? 'admin' : 'user', salt: h.salt, hash: h.hash, iter: h.iter, pending: !!pending };
   await env.DB.put('user:' + username, JSON.stringify(rec));
   return rec;
 }
@@ -212,7 +215,7 @@ async function listUsers(env) {
     const r = await env.DB.list({ prefix: 'user:', cursor });
     for (const k of r.keys) {
       const u = await getUser(env, k.name.slice('user:'.length));
-      if (u) out.push({ username: u.username, role: u.role });
+      if (u) out.push({ username: u.username, role: u.role, pending: !!u.pending });
     }
     cursor = r.list_complete ? null : r.cursor;
   } while (cursor);
@@ -263,6 +266,7 @@ async function handleLogin(request, env) {
   if (!rec || !(await verifyPassword(b.password || '', rec))) {
     return json({ error: 'invalid' }, 401);
   }
+  if (rec.pending) return json({ error: 'pending' }, 403);
   const token = await createSession(env, rec);
   return json({ ok: true, username: rec.username, role: rec.role }, 200, { 'set-cookie': sessionCookie(token) });
 }
@@ -289,7 +293,37 @@ async function handleAuth(request, env, url) {
   const username = sanitizeUser(b.username);
   const rec = await getUser(env, username);
   if (!rec || !(await verifyPassword(b.password || '', rec))) return json({ ok: false }, 401);
+  if (rec.pending) return json({ ok: false, pending: true }, 403);
   return json({ ok: true, username: rec.username, role: rec.role });
+}
+
+// Selbstregistrierung (oeffentlich, kein Secret): legt einen Benutzer mit pending:true an,
+// der erst nach Admin-Freigabe anmelden kann.
+async function handleSignup(request, env) {
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const username = sanitizeUser(b.username);
+  if (!username) return json({ error: 'bad username' }, 400);
+  if (!b.password || String(b.password).length < 4) return json({ error: 'passwort zu kurz (min. 4)' }, 400);
+  if (await getUser(env, username)) return json({ error: 'benutzername bereits vergeben' }, 409);
+  await putUser(env, username, String(b.password), 'user', true);
+  return json({ ok: true, pending: true });
+}
+
+// Admin gibt ein wartendes Konto frei.
+async function handleUserApprove(request, env) {
+  const s = await getSession(request, env);
+  if (!s) return json({ error: 'unauthorized' }, 401);
+  if (s.role !== 'admin') return json({ error: 'forbidden' }, 403);
+  let b;
+  try { b = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const username = sanitizeUser(b.username);
+  const u = await getUser(env, username);
+  if (!u) return json({ error: 'unbekannt' }, 404);
+  u.pending = false;
+  if (b.role === 'admin' || b.role === 'user') u.role = b.role;
+  await env.DB.put('user:' + username, JSON.stringify(u));
+  return json({ ok: true, username: u.username, role: u.role });
 }
 
 async function handleSeed(request, env, url) {
@@ -420,6 +454,10 @@ const PAGE = `<!DOCTYPE html>
            background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); border-radius:16px; padding:28px; }
   .login h1 { font-size:22px; text-align:center; }
   .err { color:#ffb4b4; font-size:13px; min-height:18px; text-align:center; }
+  .switch { text-align:center; font-size:13px; color:#8b97ad; }
+  .switch a { color:#7ab6ff; text-decoration:none; }
+  .switch a:hover { text-decoration:underline; }
+  .urole.pending { background:rgba(255,207,92,.16); color:#ffcf5c; }
   select { font: inherit; background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.12); color:#e7ecf5;
            border-radius:9px; padding:10px 12px; }
   .panel { margin-top:34px; background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.08);
@@ -463,14 +501,47 @@ function renderLogin(err){
       '<input id="p" type="password" placeholder="Passwort" autocomplete="current-password">' +
       '<button type="submit">Anmelden</button>' +
       '<div class="err" id="le">' + (err?esc(err):'') + '</div>' +
+      '<div class="switch">Noch kein Konto? <a href="#" id="toReg">Konto erstellen</a></div>' +
     '</form>';
+  document.getElementById('toReg').addEventListener('click', (e) => { e.preventDefault(); renderRegister(); });
   document.getElementById('lf').addEventListener('submit', async (e) => {
     e.preventDefault();
     const le = document.getElementById('le'); le.textContent = '';
     const r = await api('/api/login', { method:'POST', body: JSON.stringify({
       username: document.getElementById('u').value, password: document.getElementById('p').value }) });
     if (r.ok) { ME = await r.json(); renderApp(); }
+    else if (r.status === 403) { le.textContent = 'Konto wartet noch auf Freigabe durch einen Admin.'; }
     else { le.textContent = 'Benutzername oder Passwort falsch.'; }
+  });
+}
+
+function renderRegister(){
+  document.getElementById('root').innerHTML =
+    '<form class="login" id="rf">' +
+      '<h1>Konto erstellen</h1>' +
+      '<input id="ru" placeholder="Benutzername" autocomplete="username" autofocus>' +
+      '<input id="rp" type="password" placeholder="Passwort (min. 4 Zeichen)" autocomplete="new-password">' +
+      '<button type="submit">Registrieren</button>' +
+      '<div class="err" id="re"></div>' +
+      '<div class="switch">Schon ein Konto? <a href="#" id="toLogin">Anmelden</a></div>' +
+    '</form>';
+  document.getElementById('toLogin').addEventListener('click', (e) => { e.preventDefault(); renderLogin(); });
+  document.getElementById('rf').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const re = document.getElementById('re'); re.textContent = '';
+    const r = await api('/api/signup', { method:'POST', body: JSON.stringify({
+      username: document.getElementById('ru').value, password: document.getElementById('rp').value }) });
+    if (r.ok) {
+      document.getElementById('root').innerHTML =
+        '<div class="login"><h1>Fast geschafft</h1>' +
+        '<div class="sub" style="text-align:center;line-height:1.5">Dein Konto wurde erstellt und wartet auf die ' +
+        'Freigabe durch einen Admin. Danach kannst du dich anmelden.</div>' +
+        '<button id="back">Zurück zur Anmeldung</button></div>';
+      document.getElementById('back').addEventListener('click', () => renderLogin());
+    } else {
+      const er = await r.json().catch(()=>({}));
+      re.textContent = er.error || 'Registrierung fehlgeschlagen.';
+    }
   });
 }
 
@@ -542,9 +613,21 @@ async function loadUsers(){
   const box = document.getElementById('users'); if (!box) return;
   let users = [];
   try { const r = await api('/api/users'); if (r.ok) users = (await r.json()).users || []; } catch(e){}
+  const pending = users.filter(u => u.pending);
+  const active = users.filter(u => !u.pending);
   box.innerHTML =
+    (pending.length ?
+      '<h2>Wartende Freigaben</h2>' +
+      '<div class="ulist">' + pending.map(u =>
+        '<div class="urow">' +
+          '<span class="urole pending">wartet</span>' +
+          '<span>' + esc(u.username) + '</span>' +
+          '<button data-ok="' + esc(u.username) + '" style="margin-left:auto;padding:4px 10px">✓ Freigeben</button>' +
+          '<button class="ghost" data-del="' + esc(u.username) + '" style="padding:4px 10px">Ablehnen</button>' +
+        '</div>').join('') + '</div>'
+      : '') +
     '<h2>Benutzer</h2>' +
-    '<div class="ulist">' + users.map(u =>
+    '<div class="ulist">' + active.map(u =>
       '<div class="urow">' +
         '<span class="urole ' + (u.role==='admin'?'admin':'') + '">' + esc(u.role) + '</span>' +
         '<span>' + esc(u.username) + '</span>' +
@@ -557,6 +640,12 @@ async function loadUsers(){
       '<button type="submit">Anlegen</button>' +
     '</form>' +
     '<div class="err" id="ue"></div>';
+  box.querySelectorAll('button[data-ok]').forEach(btn => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    const r = await api('/api/users/approve', { method:'POST', body: JSON.stringify({ username: btn.dataset.ok }) });
+    if (!r.ok) { const e = await r.json().catch(()=>({})); document.getElementById('ue').textContent = e.error || 'Fehler'; }
+    loadUsers();
+  }));
   box.querySelectorAll('button[data-del]').forEach(btn => btn.addEventListener('click', async () => {
     if (!confirm('Benutzer "' + btn.dataset.del + '" löschen?')) return;
     const r = await api('/api/users/delete', { method:'POST', body: JSON.stringify({ username: btn.dataset.del }) });
@@ -589,6 +678,7 @@ export default {
       if (m === 'POST' && p === '/api/state') return await handleSetState(request, env);
       if (m === 'POST' && p === '/api/auth') return await handleAuth(request, env, url);
       if (m === 'POST' && p === '/api/seed') return await handleSeed(request, env, url);
+      if (m === 'POST' && p === '/api/signup') return await handleSignup(request, env);
       if (m === 'POST' && p === '/api/login') return await handleLogin(request, env);
       if (m === 'POST' && p === '/api/logout') return await handleLogout(request, env);
       if (m === 'GET'  && p === '/api/me') return await handleMe(request, env);
@@ -599,6 +689,7 @@ export default {
       }
       if ((m === 'GET' || m === 'POST') && p === '/api/users') return await handleUsers(request, env);
       if (m === 'POST' && p === '/api/users/delete') return await handleUserDelete(request, env);
+      if (m === 'POST' && p === '/api/users/approve') return await handleUserApprove(request, env);
       if (p === '/' || p === '/index.html') {
         return new Response(PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
       }
